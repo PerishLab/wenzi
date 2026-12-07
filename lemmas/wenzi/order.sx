@@ -1,0 +1,63 @@
+pub view Cursor {
+    pub bytes: &[u8]
+    pub at: usize
+}
+
+Cursor : Copy {}
+
+pub view Slot {
+    pub bytes: &var [u8]
+    pub at: usize
+}
+
+fn legal(width: usize) -> bool {
+    width == 1 || width == 2 || width == 4 || width == 8
+}
+
+fn fits(total: usize, at: usize, width: usize) -> bool {
+    legal(width) && at <= total && width <= total - at
+}
+
+pub fn little(cursor: Cursor, width: usize) -> Option<u64> {
+    early !fits(cursor.bytes.len(), cursor.at, width) => Option.none
+    let value: u64 = 0
+    for index in 0..width {
+        const step = (index * 8).into<u64>()
+        const byte = cursor.bytes[cursor.at + index].into<u64>()
+        value = value | (byte << step)
+    }
+    Option.some(value)
+}
+
+pub fn big(cursor: Cursor, width: usize) -> Option<u64> {
+    early !fits(cursor.bytes.len(), cursor.at, width) => Option.none
+    let value: u64 = 0
+    for index in 0..width {
+        const byte = cursor.bytes[cursor.at + index].into<u64>()
+        value = (value << 8) | byte
+    }
+    Option.some(value)
+}
+
+pub fn store(slot: &var Slot, width: usize, value: u64) -> bool {
+    early !fits(slot.bytes.len(), slot.at, width) => false
+    let rest: u64 = value
+    for index in 0..width {
+        slot.bytes[slot.at + index] = rest.as<u8>()
+        rest = rest >> 8
+    }
+    slot.at += width
+    true
+}
+
+pub fn network(slot: &var Slot, width: usize, value: u64) -> bool {
+    early !fits(slot.bytes.len(), slot.at, width) => false
+    let rest: u64 = value
+    for index in 0..width {
+        const target = slot.at + width - 1 - index
+        slot.bytes[target] = rest.as<u8>()
+        rest = rest >> 8
+    }
+    slot.at += width
+    true
+}

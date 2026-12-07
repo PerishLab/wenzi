@@ -1,0 +1,29 @@
+[layout]
+
+[[layout.seat]]
+path = "lemmas/*"
+anchor = ["simplex.toml"]
+note = "Reusable zero-host-I/O byte and structured data codec Lemmas."
+
+[[layout.seat]]
+path = "tools"
+anchor = ["guard.sx"]
+note = "Repository-private .sx verification tools, run by name."
+
+[[layout.file]]
+name = ["simplex.toml"]
+note = "Workspace manifest for simplex.workspace/v1."
+
+[[layout.file]]
+name = [".gitattributes"]
+note = "Git attribute policy."
+
+[identity]
+ns = "wenzi"
+
+[release]
+authority = "https://releases.wenzi.perish.uk"
+
+[release.simplex]
+registry = "perish"
+lemmas = ["wenzi"]

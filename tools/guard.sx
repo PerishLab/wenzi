@@ -1,0 +1,40 @@
+import wenzi.order
+
+fn matched(found: Option<u64>, wanted: u64) -> bool {
+    switch found {
+        Option.some(value) => value == wanted
+        Option.none => false
+    }
+}
+
+fn check() -> bool {
+    let bytes: [u8; 16] = [0; 16]
+    let slot = order.Slot { bytes: &var bytes, at: 0 }
+    early !order.store(&var slot, 4, 0x01020304) => false
+    early !order.network(&var slot, 4, 0x01020304) => false
+    early !order.store(&var slot, 8, 0x0807060504030201) => false
+    early slot.at != 16 => false
+    early order.store(&var slot, 1, 9) => false
+    early order.store(&var slot, 3, 9) => false
+
+    const first = order.Cursor { bytes: &bytes, at: 0 }
+    const second = order.Cursor { bytes: &bytes, at: 4 }
+    const third = order.Cursor { bytes: &bytes, at: 8 }
+    const tail = order.Cursor { bytes: &bytes, at: 14 }
+    early !matched(order.little(first, 4), 0x01020304) => false
+    early !matched(order.big(first, 4), 0x04030201) => false
+    early !matched(order.big(second, 4), 0x01020304) => false
+    early !matched(order.little(third, 8), 0x0807060504030201) => false
+    switch order.little(tail, 4) {
+        Option.some(value) => value != value
+        Option.none => switch order.big(first, 3) {
+            Option.some(value) => value != value
+            Option.none => true
+        }
+    }
+}
+
+pub fn main() -> i64 {
+    early !check() => 7
+    0
+}
