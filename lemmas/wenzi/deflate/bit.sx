@@ -1,0 +1,68 @@
+pub view Reader {
+    pub bytes: &[u8]
+    pub at: usize
+    pub used: usize
+}
+
+pub view Writer {
+    pub bytes: &var [u8]
+    pub at: usize
+    pub used: usize
+}
+
+pub fn reverse(value: usize, width: usize) -> usize {
+    let rest = value
+    let result: usize = 0
+    let left = width
+    loop {
+        early left == 0 => break
+        result = (result << 1) | (rest & 1)
+        rest = rest >> 1
+        left -= 1
+    }
+    result
+}
+
+Reader : Self {
+    pub fn align(self: &var Self) {
+        self.at += (self.used + 7) >> 3
+        self.used = 0
+    }
+    pub fn read(self: &var Self, width: usize) -> Option<usize> {
+        let value: usize = 0
+        for index in 0..width {
+            early self.at >= self.bytes.len() => Option.none
+            const byte = self.bytes[self.at].into<usize>()
+            const low = (byte >> self.used) & 1
+            value = value | (low << index)
+            const next = self.used + 1
+            self.at += next >> 3
+            self.used = next & 7
+        }
+        Option.some(value)
+    }
+}
+
+fn seed(byte: u8, used: usize) -> u8 {
+    early used == 0 => 0
+    byte
+}
+
+Writer : Self {
+    pub fn write(self: &var Self, value: usize, width: usize) -> bool {
+        for index in 0..width {
+            early self.at >= self.bytes.len() => false
+            const prior = seed(self.bytes[self.at], self.used)
+            const low = (((value >> index) & 1) << self.used).as<u8>()
+            self.bytes[self.at] = prior | low
+            const next = self.used + 1
+            self.at += next >> 3
+            self.used = next & 7
+        }
+        true
+    }
+    pub fn size(self: &Self) -> usize {
+        early self.used == 0 => self.at
+        self.at + 1
+    }
+}

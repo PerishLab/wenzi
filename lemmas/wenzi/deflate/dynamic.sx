@@ -1,0 +1,68 @@
+import wenzi.deflate.{bit, tree}
+
+const order: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+struct Run {
+    width: u8
+    count: usize
+}
+
+fn widths(table: &var [u16], reader: &var bit.Reader) -> Option<bool> {
+    const count = reader.read(4)? + 4
+    let lengths: [u8; 19] = [0; 19]
+    for index in 0..count {
+        lengths[order[index]] = reader.read(3)?.as<u8>()
+    }
+    tree.build(&lengths, table, false)
+}
+
+fn zeros(symbol: usize, reader: &var bit.Reader) -> Option<Run> {
+    early symbol == 17 => Option.some(Run { width: 0, count: reader.read(3)? + 3 })
+    Option.some(Run { width: 0, count: reader.read(7)? + 11 })
+}
+
+fn repeat(previous: Option<u8>, symbol: usize, reader: &var bit.Reader) -> Option<Run> {
+    early symbol < 16 => Option.some(Run { width: symbol.as<u8>(), count: 1 })
+    early symbol > 16 => zeros(symbol, reader)
+    const width = previous?
+    Option.some(Run { width, count: reader.read(2)? + 3 })
+}
+
+fn decode(lengths: &var [u8], table: &[u16], reader: &var bit.Reader) -> Option<bool> {
+    let index: usize = 0
+    let previous: Option<u8> = Option.none
+    loop {
+        early index == lengths.len() => break
+        const symbol = tree.read(table, reader)?
+        const run = repeat(previous, symbol, reader)?
+        early run.count > lengths.len() - index => Option.none
+        for offset in index..(index + run.count) {
+            lengths[offset] = run.width
+        }
+        index += run.count
+        previous = Option.some(run.width)
+    }
+    Option.some(true)
+}
+
+fn expand(lengths: &var [u8], reader: &var bit.Reader) -> Option<bool> {
+    let table: [u16; 304] = [0; 304]
+    const ready = widths(&var table, reader)?
+    early !ready => Option.none
+    decode(lengths, &table, reader)
+}
+
+pub fn read(tables: &var [u16], reader: &var bit.Reader) -> Option<bool> {
+    const edge = tree.size
+    early tables.len() != edge * 2 => Option.none
+    const literal = reader.read(5)? + 257
+    const distance = reader.read(5)? + 1
+    early literal > 286 => Option.none
+    let lengths: [u8; 318] = [0; 318]
+    const total = literal + distance
+    const ready = expand(&var lengths[..total], reader)?
+    early !ready || lengths[256] == 0 => Option.none
+    const built = tree.build(&lengths[..literal], &var tables[..edge], true)?
+    early !built => Option.none
+    tree.build(&lengths[literal..total], &var tables[edge..], true)
+}

@@ -1,0 +1,28 @@
+pub fn adler(source: &[u8]) -> u32 {
+    let low: u32 = 1
+    let high: u32 = 0
+    for index in 0..source.len() {
+        low = (low + source[index].into<u32>()) % 65521
+        high = (high + low) % 65521
+    }
+    (high << 16) | low
+}
+
+fn step(value: u32) -> u32 {
+    early (value & 1) == 0 => value >> 1
+    (value >> 1) ^ 0xedb88320
+}
+
+pub fn crc(source: &[u8]) -> u32 {
+    let value: u32 = 0xffffffff
+    for index in 0..source.len() {
+        value = value ^ source[index].into<u32>()
+        let left: usize = 8
+        loop {
+            early left == 0 => break
+            value = step(value)
+            left -= 1
+        }
+    }
+    value ^ 0xffffffff
+}

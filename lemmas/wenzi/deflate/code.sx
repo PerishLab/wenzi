@@ -1,0 +1,45 @@
+import wenzi.deflate.bit
+
+pub struct Word {
+    pub base: usize
+    pub extra: usize
+}
+
+pub fn length(symbol: usize) -> Word {
+    const index = symbol - 257
+    early index < 8 => Word { base: index + 3, extra: 0 }
+    early index == 28 => Word { base: 258, extra: 0 }
+    const extra = (index >> 2) - 1
+    Word { base: ((4 + (index & 3)) << extra) + 3, extra }
+}
+
+pub fn distance(symbol: usize) -> Word {
+    early symbol < 4 => Word { base: symbol + 1, extra: 0 }
+    const extra = (symbol >> 1) - 1
+    Word { base: ((2 + (symbol & 1)) << extra) + 1, extra }
+}
+
+fn upper(symbol: usize) -> Word {
+    early symbol < 280 => Word { base: symbol - 256, extra: 7 }
+    Word { base: symbol - 88, extra: 8 }
+}
+
+pub fn fixed(symbol: usize) -> Word {
+    early symbol < 144 => Word { base: symbol + 48, extra: 8 }
+    early symbol < 256 => Word { base: symbol + 256, extra: 9 }
+    upper(symbol)
+}
+
+fn extend(prefix: usize, reader: &var bit.Reader) -> Option<usize> {
+    const value = (prefix << 1) | reader.read(1)?
+    early value < 192 => Option.some(value - 48)
+    early value < 200 => Option.some(value + 88)
+    const last = (value << 1) | reader.read(1)?
+    Option.some(last - 256)
+}
+
+pub fn literal(reader: &var bit.Reader) -> Option<usize> {
+    const prefix = bit.reverse(reader.read(7)?, 7)
+    early prefix < 24 => Option.some(prefix + 256)
+    extend(prefix, reader)
+}

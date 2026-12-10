@@ -1,0 +1,140 @@
+import wenzi.deflate.{bit, code, dynamic, tree}
+
+view Sink {
+    bytes: &var [u8]
+    at: usize
+    window: usize
+}
+
+enum Kind: u8 {
+    stored = 0
+    fixed = 1
+    dynamic = 2
+    invalid = 3
+}
+
+bucket classify(value: u8) -> Kind on value {
+    0 => Kind.stored
+    1 => Kind.fixed
+    2 => Kind.dynamic
+    _ => Kind.invalid
+}
+
+view Codes {
+    tables: &[u16]
+}
+
+fn length(symbol: usize, reader: &var bit.Reader) -> Option<usize> {
+    early symbol > 285 => Option.none
+    const word = code.length(symbol)
+    const count = word.base + reader.read(word.extra)?
+    early symbol == 284 && count == 258 => Option.none
+    Option.some(count)
+}
+
+fn distance(symbol: usize, reader: &var bit.Reader) -> Option<usize> {
+    early symbol >= 30 => Option.none
+    const word = code.distance(symbol)
+    Option.some(word.base + reader.read(word.extra)?)
+}
+
+Codes : Self {
+    fn literal(self: &Self, reader: &var bit.Reader) -> Option<usize> {
+        early self.tables.len() == 0 => code.literal(reader)
+        tree.read(&self.tables[..tree.size], reader)
+    }
+    fn distance(self: &Self, reader: &var bit.Reader) -> Option<usize> {
+        early self.tables.len() == 0 => Option.some(bit.reverse(reader.read(5)?, 5))
+        tree.read(&self.tables[tree.size..], reader)
+    }
+}
+
+Sink : Self {
+    fn stored(self: &var Self, reader: &var bit.Reader) -> Option<bool> {
+        reader.align()
+        const count = reader.read(16)?
+        const mask = reader.read(16)?
+        early (count ^ mask) != 65535 => Option.none
+        early count > reader.bytes.len() - reader.at || count > self.bytes.len() - self.at => Option.none
+        for index in 0..count {
+            self.bytes[self.at + index] = reader.bytes[reader.at + index]
+        }
+        self.at += count
+        reader.at += count
+        Option.some(true)
+    }
+    fn literal(self: &var Self, symbol: usize) -> Option<bool> {
+        early self.at >= self.bytes.len() => Option.none
+        self.bytes[self.at] = symbol.as<u8>()
+        self.at += 1
+        Option.some(true)
+    }
+    fn copy(self: &var Self, count: usize, span: usize) -> Option<bool> {
+        early span > self.at || span > self.window => Option.none
+        early count > self.bytes.len() - self.at => Option.none
+        const start = self.at - span
+        for index in 0..count {
+            self.bytes[self.at + index] = self.bytes[start + index]
+        }
+        self.at += count
+        Option.some(true)
+    }
+    fn token(self: &var Self, symbol: usize, reader: &var bit.Reader, codes: &Codes) -> Option<bool> {
+        early symbol < 256 => self.literal(symbol)
+        const count = length(symbol, reader)?
+        const index = codes.distance(reader)?
+        self.copy(count, distance(index, reader)?)
+    }
+    fn coded(self: &var Self, reader: &var bit.Reader, codes: Codes) -> Option<bool> {
+        loop {
+            const symbol = codes.literal(reader)?
+            early symbol == 256 => break
+            const emitted = self.token(symbol, reader, &codes)?
+            early !emitted => Option.none
+        }
+        Option.some(true)
+    }
+    fn expand(self: &var Self, reader: &var bit.Reader) -> Option<bool> {
+        let tables: [u16; 608] = [0; 608]
+        const built = dynamic.read(&var tables, reader)?
+        early !built => Option.none
+        self.coded(reader, Codes { tables: &tables })
+    }
+    fn fixed(self: &var Self, reader: &var bit.Reader) -> Option<bool> {
+        const empty: [u16; 1] = [0; 1]
+        self.coded(reader, Codes { tables: &empty[..0] })
+    }
+    fn block(self: &var Self, reader: &var bit.Reader) -> Option<bool> {
+        const kind = classify(reader.read(2)?.as<u8>())
+        switch kind {
+            Kind.stored => self.stored(reader)
+            Kind.fixed => self.fixed(reader)
+            Kind.dynamic => self.expand(reader)
+            Kind.invalid => Option.none
+        }
+    }
+}
+
+fn ceiling(limit: usize, capacity: usize) -> usize {
+    early limit < capacity => limit
+    capacity
+}
+
+pub fn bounded(input: &[u8], out: &var [u8], limit: usize, window: usize) -> Option<usize> {
+    const capacity = ceiling(limit, out.len())
+    let reader = bit.Reader { bytes: input, at: 0, used: 0 }
+    let sink = Sink { bytes: &var out[..capacity], at: 0, window }
+    loop {
+        const last = reader.read(1)?
+        const decoded = sink.block(&var reader)?
+        early !decoded => Option.none
+        early last == 1 => break
+    }
+    reader.align()
+    early reader.at != input.len() => Option.none
+    Option.some(sink.at)
+}
+
+pub fn decompress(input: &[u8], out: &var [u8], limit: usize) -> Option<usize> {
+    bounded(input, out, limit, 32768)
+}
