@@ -14,6 +14,7 @@ Wenzi（正式封域 / Standing Bailiwick，`Project #19 · Simplex · Ecosystem
 - **Compact**：位于 `lemmas/wenzi/compact.sx`，基于 `Reader` 与 `Writer` 视图提供无符号 `LEB128`（`u64`，上限 10 字节并拒绝截断、超 10 字节序列及第 10 字节 `> 0x01` 溢出）、有符号 ZigZag（`fold` / `expand`）与有符号 `LEB128`（`i64`）以及 QUIC 变长整数（RFC 9000 Section 16，1/2/4/8 字节大端前缀，最大 62 位）的纯内存编解码。
 - **Hex**：位于 `lemmas/wenzi/hex.sx`，提供无查表纯算术小写十六进制编码（`encode`）与大小写不敏感解码（`decode`），显式拒绝奇数长度、目标切片容量不足及非十六进制字节。
 - **Base**：位于 `lemmas/wenzi/base.sx`，基于 `Format`（`standard`、`web`、`padded`）提供标准 Base64（RFC 4648 Section 4）与 URL 安全 Base64URL（RFC 4648 Section 5，无填充与规范填充）编解码，严格拒绝非法长度、流中填充符、越界字符、目标容量不足及尾部未用填充位非零的非规范编码。
+- **JSON** 提供 RFC 8259 的纯内存扫描、结构化查询和确定性序列化，位于 `lemmas/wenzi/json/`。`scan.Scanner.next` 按输入字节区间逐个返回词法记号，以 `Kind.end` 标记输入结束。`tree.parse` 使用调用方的节点与解码缓冲区，结果由 `Document.valid` 判定，根节点编号为 `1`。`node`、`item` 和 `find` 查询结构，`raw` 借用原始数字字节，`text` 借用原始或解码后的字符串字节。`number.Source` 的 `signed` 和 `whole` 提取可精确表示的 `i64` 与 `u64`。解析校验 UTF-8 与 UTF-16 代理对，拒绝同一对象中解码后重复的键，并限制容器嵌套为 64 层。`render.render` 写入调用方的 `order.Slot`，逐层按键的 UTF-8 字节排序，使用最短字符串转义并保留数字原始拼写。
 
 ## Invariants
 

@@ -1,3 +1,3 @@
 schema = "simplex.workspace/v1"
 lemmas = ["wenzi"]
-terms = ["wenzi"]
+terms = ["json", "wenzi"]

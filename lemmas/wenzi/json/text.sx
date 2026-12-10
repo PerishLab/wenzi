@@ -1,0 +1,96 @@
+import wenzi.json.scalar
+import wenzi.order
+
+pub view Source {
+    pub bytes: &[u8]
+}
+
+Source : Copy {}
+
+pub struct Span {
+    pub end: usize
+    pub escaped: bool
+}
+
+fn narrow(value: u32) -> usize {
+    early value < 0x10000 => 3
+    4
+}
+
+fn width(value: u32) -> usize {
+    early value < 0x80 => 1
+    early value < 0x800 => 2
+    narrow(value)
+}
+
+fn prefix(count: usize) -> u8 {
+    early count == 2 => 0xc0
+    early count == 3 => 0xe0
+    0xf0
+}
+
+fn head(value: u32, count: usize) -> u8 {
+    const shift = ((count - 1) * 6).as<u32>()
+    prefix(count) | (value >> shift).as<u8>()
+}
+
+fn emit(slot: &var order.Slot, value: u32) -> bool {
+    const count = width(value)
+    early slot.at > slot.bytes.len() || count > slot.bytes.len() - slot.at => false
+    early count == 1 => order.store(slot, 1, value.into<u64>())
+    slot.bytes[slot.at] = head(value, count)
+    for index in 1..count {
+        const shift = ((count - index - 1) * 6).as<u32>()
+        slot.bytes[slot.at + index] = 0x80 | ((value >> shift) & 0x3f).as<u8>()
+    }
+    slot.at += count
+    true
+}
+
+fn write(bytes: &[u8], slot: &var order.Slot) -> Option<usize> {
+    const source = Source { bytes }
+    let at: usize = 0
+    loop {
+        early at == bytes.len() => break
+        early bytes[at] == 34 => Option.none
+        const item = source.step(at)?
+        early !emit(slot, item.value) => Option.none
+        at = item.end
+    }
+    Option.some(slot.at)
+}
+
+pub fn decode(bytes: &[u8], slot: &var order.Slot) -> bool {
+    const start = slot.at
+    early start > slot.bytes.len() => false
+    switch write(bytes, slot) {
+        Option.some(end) => end >= start
+        Option.none => {
+            slot.at = start
+            false
+        }
+    }
+}
+
+Source : Self {
+    fn step(self: Self, at: usize) -> Option<scalar.Step> {
+        const byte = self.bytes[at]
+        early byte < 0x20 => Option.none
+        const source = scalar.Source { bytes: self.bytes }
+        early byte == 92 => source.escape(at + 1)
+        source.raw(at)
+    }
+    pub fn measure(self: Self, start: usize) -> Option<Span> {
+        let at = start
+        let escaped = false
+        loop {
+            early at >= self.bytes.len() => Option.none
+            const byte = self.bytes[at]
+            early byte == 34 => break
+            escaped = escaped || byte == 92
+            const item = self.step(at)?
+            at = item.end
+        }
+        Option.some(Span { end: at + 1, escaped })
+    }
+}

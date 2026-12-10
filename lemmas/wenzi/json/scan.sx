@@ -1,0 +1,112 @@
+import wenzi.json.{number, text}
+
+view Source {
+    bytes: &[u8]
+}
+
+Source : Copy {}
+
+pub enum Kind {
+    end
+    object
+    array
+    brace
+    bracket
+    comma
+    colon
+    string
+    number
+    yes
+    no
+    null
+}
+
+Kind : Copy {}
+
+pub struct Token {
+    pub kind: Kind
+    pub start: usize
+    pub end: usize
+    pub escaped: bool
+}
+
+Token : Copy {}
+
+pub struct Scanner {
+    pub at: usize
+}
+
+fn space(byte: u8) -> bool {
+    early byte == 32 => true
+    byte == 9 || byte == 10 || byte == 13
+}
+
+fn width(kind: Kind) -> usize {
+    early kind == Kind.no => 5
+    4
+}
+
+fn token(kind: Kind, start: usize, end: usize) -> Token {
+    Token { kind, start, end, escaped: false }
+}
+
+bucket classify(byte: u8) -> Kind on byte {
+    123 => Kind.object
+    91 => Kind.array
+    125 => Kind.brace
+    93 => Kind.bracket
+    44 => Kind.comma
+    58 => Kind.colon
+    34 => Kind.string
+    116 => Kind.yes
+    102 => Kind.no
+    110 => Kind.null
+    _ => Kind.number
+}
+
+Scanner : Self {
+    pub fn next(self: &var Self, bytes: &[u8]) -> Option<Token> {
+        early self.at > bytes.len() => Option.none
+        const source = Source { bytes }
+        const found = source.read(source.skip(self.at))?
+        self.at = found.end
+        Option.some(found)
+    }
+}
+
+Source : Self {
+    fn skip(self: Self, start: usize) -> usize {
+        let at = start
+        loop {
+            early at >= self.bytes.len() => break
+            early !space(self.bytes[at]) => break
+            at += 1
+        }
+        at
+    }
+    fn literal(self: Self, start: usize, word: Text, kind: Kind) -> Option<Token> {
+        const count = width(kind)
+        early count > self.bytes.len() - start => Option.none
+        const end = start + count
+        early &self.bytes[start..end] != word => Option.none
+        Option.some(token(kind, start, end))
+    }
+    fn string(self: Self, start: usize) -> Option<Token> {
+        const span = text.Source { bytes: self.bytes }.measure(start + 1)?
+        Option.some(Token { kind: Kind.string, start, end: span.end, escaped: span.escaped })
+    }
+    fn read(self: Self, start: usize) -> Option<Token> {
+        early start == self.bytes.len() => Option.some(token(Kind.end, start, start))
+        const kind = classify(self.bytes[start])
+        const end = start + 1
+        switch kind {
+            Kind.string => self.string(start)
+            Kind.yes => self.literal(start, "true", kind)
+            Kind.no => self.literal(start, "false", kind)
+            Kind.null => self.literal(start, "null", kind)
+            Kind.number => Option.some(token(kind, start, number.Source { bytes: self.bytes }.measure(start)?))
+            Kind.object | Kind.array | Kind.brace | Kind.bracket | Kind.comma | Kind.colon => Option.some(token(kind, start, end))
+            Kind.end => Option.none
+        }
+    }
+}
