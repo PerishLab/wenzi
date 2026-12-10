@@ -1,0 +1,194 @@
+const limit: u64 = 0x3fffffffffffffff
+const mask: u64 = 0xffffffffffffffff
+const lead: u64 = 0xfe00000000000000
+
+pub view Reader {
+    pub bytes: &[u8]
+    pub at: usize
+}
+
+pub view Writer {
+    pub bytes: &var [u8]
+    pub at: usize
+}
+
+pub fn fold(value: i64) -> u64 {
+    const bits = value.as<u64>()
+    early value < 0 => ((bits ^ mask) << 1) | 1
+    bits << 1
+}
+
+pub fn expand(code: u64) -> i64 {
+    const half = code >> 1
+    early (code & 1) == 1 => (half ^ mask).as<i64>()
+    half.as<i64>()
+}
+
+fn wide(value: u64) -> usize {
+    early value <= 0x3fffffff => 4
+    early value <= limit => 8
+    0
+}
+
+fn span(value: u64) -> usize {
+    early value <= 0x3f => 1
+    early value <= 0x3fff => 2
+    wide(value)
+}
+
+fn high(width: usize) -> u8 {
+    early width == 4 => 0x80
+    0xc0
+}
+
+fn tag(width: usize) -> u8 {
+    early width == 1 => 0x00
+    early width == 2 => 0x40
+    high(width)
+}
+
+fn prefix(byte: u8) -> usize {
+    const shift = (byte >> 6).into<usize>()
+    1 << shift
+}
+
+fn measure(value: u64) -> usize {
+    for step in 0..9 {
+        const shift = ((step + 1) * 7).into<u64>()
+        early (value >> shift) == 0 => step + 1
+    }
+    10
+}
+
+fn fill(value: i64) -> u64 {
+    early value < 0 => lead
+    0
+}
+
+fn goal(value: i64) -> u64 {
+    early value < 0 => mask
+    0
+}
+
+fn done(next: u64, end: u64, byte: u8) -> bool {
+    const sign = (byte & 0x40) != 0
+    const want = end != 0
+    next == end && sign == want
+}
+
+fn count(value: i64) -> usize {
+    const top = fill(value)
+    const end = goal(value)
+    let rest = value.as<u64>()
+    for step in 0..9 {
+        const byte = (rest & 0x7f).as<u8>()
+        rest = (rest >> 7) | top
+        early done(rest, end, byte) => step + 1
+    }
+    10
+}
+
+fn extend(value: u64, step: usize, byte: u8) -> u64 {
+    early step >= 9 || (byte & 0x40) == 0 => value
+    const bits = ((step + 1) * 7).into<u64>()
+    value | (mask << bits)
+}
+
+fn mark(index: usize, need: usize, byte: u8) -> u8 {
+    early index + 1 < need => byte | 0x80
+    byte
+}
+
+Reader : Self {
+    pub fn raw(self: &var Self) -> Option<u64> {
+        let value: u64 = 0
+        let offset = self.at
+        for step in 0..10 {
+            early offset >= self.bytes.len() => Option.none
+            const byte = self.bytes[offset]
+            offset += 1
+            early step == 9 && byte > 0x01 => Option.none
+            const shift = (step * 7).into<u64>()
+            const low = (byte & 0x7f).into<u64>()
+            value = value | (low << shift)
+            early (byte & 0x80) == 0 => break
+        }
+        self.at = offset
+        Option.some(value)
+    }
+    pub fn signed(self: &var Self) -> Option<i64> {
+        let value: u64 = 0
+        let offset = self.at
+        let last: u8 = 0
+        let used: usize = 0
+        for step in 0..10 {
+            early offset >= self.bytes.len() => Option.none
+            const byte = self.bytes[offset]
+            offset += 1
+            early step == 9 && byte != 0x00 && byte != 0x7f => Option.none
+            const bit = (step * 7).into<u64>()
+            const low = (byte & 0x7f).into<u64>()
+            value = value | (low << bit)
+            last = byte
+            used = step
+            early (byte & 0x80) == 0 => break
+        }
+        self.at = offset
+        Option.some(extend(value, used, last).as<i64>())
+    }
+    pub fn compact(self: &var Self) -> Option<u64> {
+        early self.at >= self.bytes.len() => Option.none
+        const head = self.bytes[self.at]
+        const width = prefix(head)
+        early width > self.bytes.len() - self.at => Option.none
+        let value: u64 = (head & 0x3f).into<u64>()
+        for index in 1..width {
+            const byte = self.bytes[self.at + index].into<u64>()
+            value = (value << 8) | byte
+        }
+        self.at += width
+        Option.some(value)
+    }
+}
+
+Writer : Self {
+    pub fn raw(self: &var Self, value: u64) -> bool {
+        const need = measure(value)
+        early self.at > self.bytes.len() || need > self.bytes.len() - self.at => false
+        let rest = value
+        for index in 0..need {
+            const raw = (rest & 0x7f).as<u8>()
+            rest = rest >> 7
+            self.bytes[self.at + index] = mark(index, need, raw)
+        }
+        self.at += need
+        true
+    }
+    pub fn signed(self: &var Self, value: i64) -> bool {
+        const need = count(value)
+        early self.at > self.bytes.len() || need > self.bytes.len() - self.at => false
+        const top = fill(value)
+        let rest = value.as<u64>()
+        for index in 0..need {
+            const raw = (rest & 0x7f).as<u8>()
+            rest = (rest >> 7) | top
+            self.bytes[self.at + index] = mark(index, need, raw)
+        }
+        self.at += need
+        true
+    }
+    pub fn compact(self: &var Self, value: u64) -> bool {
+        const width = span(value)
+        early width == 0 || self.at > self.bytes.len() => false
+        early width > self.bytes.len() - self.at => false
+        let rest = value
+        for index in 0..width {
+            const target = self.at + width - 1 - index
+            self.bytes[target] = rest.as<u8>()
+            rest = rest >> 8
+        }
+        self.bytes[self.at] = self.bytes[self.at] | tag(width)
+        self.at += width
+        true
+    }
+}

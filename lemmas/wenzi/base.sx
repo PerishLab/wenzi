@@ -1,0 +1,245 @@
+enum Alphabet {
+    standard
+    web
+}
+
+Alphabet : Copy {}
+
+pub enum Format {
+    standard
+    web
+    padded
+}
+
+Format : Copy {}
+
+enum Tail {
+    empty
+    single
+    double
+}
+
+struct Chunk {
+    bits: u32
+    target: usize
+    count: usize
+}
+
+fn core(code: u8) -> u8 {
+    early code < 26 => 65 + code
+    early code < 52 => 71 + code
+    code - 4
+}
+
+fn letter(byte: u8) -> u8 {
+    early byte >= 65 && byte <= 90 => byte - 65
+    early byte >= 97 && byte <= 122 => byte - 71
+    255
+}
+
+fn pick(code: u8, first: u8, second: u8) -> u8 {
+    early code == 62 => first
+    second
+}
+
+fn extra(byte: u8, first: u8, second: u8) -> u8 {
+    early byte == first => 62
+    early byte == second => 63
+    255
+}
+
+fn classify(remainder: usize) -> Tail {
+    early remainder == 1 => Tail.single
+    early remainder == 2 => Tail.double
+    Tail.empty
+}
+
+fn shape(remainder: usize) -> Tail {
+    early remainder == 2 => Tail.single
+    early remainder == 3 => Tail.double
+    Tail.empty
+}
+
+fn equal(flag: bool, count: usize) -> usize {
+    early flag => count
+    0
+}
+
+fn fill(output: &var [u8], offset: usize, count: usize) {
+    for index in 0..count {
+        output[offset + index] = 61
+    }
+}
+
+fn store(output: &var [u8], chunk: Chunk) {
+    for step in 0..chunk.count {
+        const shift = ((chunk.count - 1 - step) * 8).into<u32>()
+        output[chunk.target + step] = (chunk.bits >> shift).as<u8>()
+    }
+}
+
+Alphabet : Self {
+    fn symbol(self: Self, code: u8) -> u8 {
+        early code < 62 => core(code)
+        switch self {
+            Alphabet.standard => pick(code, 43, 47)
+            Alphabet.web => pick(code, 45, 95)
+        }
+    }
+    fn value(self: Self, byte: u8) -> u8 {
+        const mapped = letter(byte)
+        early mapped < 64 => mapped
+        early byte >= 48 && byte <= 57 => byte + 4
+        switch self {
+            Alphabet.standard => extra(byte, 43, 47)
+            Alphabet.web => extra(byte, 45, 95)
+        }
+    }
+    fn block(self: Self, input: &[u8], offset: usize) -> u32 {
+        let packed: u32 = 0
+        for step in 0..4 {
+            const code = self.value(input[offset + step])
+            early code >= 64 => 0xffffffff
+            packed = (packed << 6) | code.into<u32>()
+        }
+        packed
+    }
+    fn last(self: Self, input: &[u8], offset: usize, remainder: usize) -> u32 {
+        let packed: u32 = 0
+        for step in 0..remainder {
+            const code = self.value(input[offset + step])
+            early code >= 64 => 0xffffffff
+            packed = (packed << 6) | code.into<u32>()
+        }
+        early remainder == 2 && (packed & 15) != 0 => 0xffffffff
+        early remainder == 2 => packed >> 4
+        const mask = packed & 3
+        early mask != 0 => 0xffffffff
+        packed >> 2
+    }
+    fn emit(self: Self, output: &var [u8], chunk: Chunk) {
+        for step in 0..chunk.count {
+            const shift = ((chunk.count - 1 - step) * 6).into<u32>()
+            const code = ((chunk.bits >> shift) & 63).as<u8>()
+            output[chunk.target + step] = self.symbol(code)
+        }
+    }
+}
+
+fn raw(input: &[u8]) -> usize {
+    const length = input.len()
+    early (length & 3) == 1 => length + 1
+    length
+}
+
+fn trim(input: &[u8]) -> usize {
+    const length = input.len()
+    early (length & 3) != 0 => length + 1
+    const end = input[length - 1]
+    early end != 61 => length
+    early input[length - 2] == 61 => length - 2
+    length - 1
+}
+
+fn active(flag: bool, input: &[u8]) -> usize {
+    early input.len() == 0 => 0
+    early flag => trim(input)
+    raw(input)
+}
+
+fn ending(flag: bool, remainder: usize) -> usize {
+    early remainder == 0 => 0
+    early flag => 4
+    remainder + 1
+}
+
+fn trailing(remainder: usize) -> usize {
+    early remainder == 0 => 0
+    remainder - 1
+}
+
+Format : Self {
+    fn alphabet(self: Self) -> Alphabet {
+        switch self {
+            Format.standard => Alphabet.standard
+            Format.web => Alphabet.web
+            Format.padded => Alphabet.web
+        }
+    }
+    fn uses(self: Self) -> bool {
+        switch self {
+            Format.standard => true
+            Format.web => false
+            Format.padded => true
+        }
+    }
+    pub fn encode(self: Self, input: &[u8], output: &var [u8]) -> Option<usize> {
+        const scheme = self.alphabet()
+        const flag = self.uses()
+        const full = input.len() / 3
+        const remainder = input.len() % 3
+        const end = ending(flag, remainder)
+        early output.len() < end => Option.none
+        early full > (output.len() - end) / 4 => Option.none
+        for index in 0..full {
+            const source = index * 3
+            let bits: u32 = 0
+            for step in 0..3 {
+                bits = (bits << 8) | input[source + step].into<u32>()
+            }
+            const chunk = Chunk { bits, target: index * 4, count: 4 }
+            scheme.emit(output, chunk)
+        }
+        const source = full * 3
+        const target = full * 4
+        switch classify(remainder) {
+            Tail.single => {
+                const bits = input[source].into<u32>() << 4
+                const chunk = Chunk { bits, target, count: 2 }
+                scheme.emit(output, chunk)
+                fill(output, target + 2, equal(flag, 2))
+            }
+            Tail.double => {
+                const first = input[source].into<u32>()
+                const second = input[source + 1].into<u32>()
+                const bits = (first << 10) | (second << 2)
+                const chunk = Chunk { bits, target, count: 3 }
+                scheme.emit(output, chunk)
+                fill(output, target + 3, equal(flag, 1))
+            }
+            Tail.empty => {}
+        }
+        Option.some(full * 4 + end)
+    }
+    pub fn decode(self: Self, input: &[u8], output: &var [u8]) -> Option<usize> {
+        const scheme = self.alphabet()
+        const count = active(self.uses(), input)
+        early count > input.len() => Option.none
+        const full = count / 4
+        const remainder = count % 4
+        const need = full * 3 + trailing(remainder)
+        early need > output.len() => Option.none
+        for index in 0..full {
+            const bits = scheme.block(input, index * 4)
+            early bits > 0xffffff => Option.none
+            const chunk = Chunk { bits, target: index * 3, count: 3 }
+            store(output, chunk)
+        }
+        switch shape(remainder) {
+            Tail.single => {
+                const bits = scheme.last(input, full * 4, 2)
+                early bits > 0xffff => Option.none
+                const chunk = Chunk { bits, target: full * 3, count: 1 }
+                store(output, chunk)
+            }
+            Tail.double => {
+                const bits = scheme.last(input, full * 4, 3)
+                early bits > 0xffff => Option.none
+                const chunk = Chunk { bits, target: full * 3, count: 2 }
+                store(output, chunk)
+            }
+            Tail.empty => {}
+        }
+        Option.some(need)
+    }
+}
