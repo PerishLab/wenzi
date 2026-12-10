@@ -1,0 +1,80 @@
+import wenzi.deflate.bit
+
+pub const size: usize = 304
+
+fn measure(lengths: &[u8], counts: &var [u16]) -> Option<usize> {
+    let maximum: usize = 0
+    for width in 1..16 {
+        counts[width] = 0
+    }
+    for symbol in 0..lengths.len() {
+        const width = lengths[symbol].into<usize>()
+        early width == 0 => continue
+        early width > 15 => Option.none
+        counts[width] += 1
+    }
+    for width in 1..16 {
+        early counts[width] == 0 => continue
+        maximum = width
+    }
+    Option.some(maximum)
+}
+
+fn space(counts: &[u16], width: usize) -> Option<usize> {
+    let left: usize = 1
+    for index in 1..(width + 1) {
+        const slots = left * 2
+        const count = counts[index].into<usize>()
+        early count > slots => Option.none
+        left = slots - count
+    }
+    Option.some(left)
+}
+
+fn offsets(counts: &[u16]) -> [usize; 16] {
+    let starts: [usize; 16] = [16; 16]
+    for width in 2..16 {
+        starts[width] = starts[width - 1] + counts[width - 1].into<usize>()
+    }
+    starts
+}
+
+pub fn build(lengths: &[u8], table: &var [u16], sparse: bool) -> Option<bool> {
+    early lengths.len() > 288 || table.len() < size => Option.none
+    const width = measure(lengths, &var table[..16])?
+    const left = space(&table[..16], width)?
+    const single = sparse && width == 1
+    const empty = sparse && lengths.len() == 1 && width == 0
+    early left != 0 && !single && !empty => Option.none
+    table[0] = width.as<u16>()
+    let starts = offsets(&table[..16])
+    for symbol in 0..lengths.len() {
+        const length = lengths[symbol].into<usize>()
+        early length == 0 => continue
+        table[starts[length]] = symbol.as<u16>()
+        starts[length] += 1
+    }
+    Option.some(true)
+}
+
+fn symbol(table: &[u16], index: usize) -> Option<usize> {
+    early index >= table.len() => Option.none
+    Option.some(table[index].into<usize>())
+}
+
+pub fn read(table: &[u16], reader: &var bit.Reader) -> Option<usize> {
+    early table.len() < size => Option.none
+    let value: usize = 0
+    let first: usize = 0
+    let index: usize = 16
+    const maximum = table[0].into<usize>()
+    early maximum > 15 => Option.none
+    for width in 1..(maximum + 1) {
+        value = (value << 1) | reader.read(1)?
+        const count = table[width].into<usize>()
+        early value < first + count => symbol(table, index + value - first)
+        index += count
+        first = (first + count) << 1
+    }
+    Option.none
+}

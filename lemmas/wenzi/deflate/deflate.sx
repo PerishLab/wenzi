@@ -1,0 +1,96 @@
+import wenzi.deflate.{bit, code}
+
+view Source {
+    input: &[u8]
+    at: usize
+    table: &var [usize]
+}
+
+Source : Self {
+    fn hash(self: &Self) -> usize {
+        let value = self.input[self.at].into<usize>()
+        value = value * 31 + self.input[self.at + 1].into<usize>()
+        value = value * 31 + self.input[self.at + 2].into<usize>()
+        value & (self.table.len() - 1)
+    }
+    fn measure(self: &Self, span: usize) -> usize {
+        early span == 0 => 0
+        let count: usize = 0
+        const previous = self.at - span
+        loop {
+            early count == 258 || count == self.input.len() - self.at => break
+            early self.input[self.at + count] != self.input[previous + count] => break
+            count += 1
+        }
+        count
+    }
+    fn search(self: &var Self) -> usize {
+        early self.input.len() - self.at < 3 => 0
+        const index = self.hash()
+        const entry = self.table[index]
+        self.table[index] = self.at + 1
+        early entry == 0 => 0
+        const span = self.at - (entry - 1)
+        early span > 32768 => 0
+        span
+    }
+    fn emit(self: &var Self, writer: &var bit.Writer) -> Option<usize> {
+        const span = self.search()
+        const count = self.measure(span)
+        early count >= 3 => match(writer, count, span)
+        early !fixed(writer, self.input[self.at].into<usize>()) => Option.none
+        Option.some(1)
+    }
+}
+
+fn fixed(writer: &var bit.Writer, symbol: usize) -> bool {
+    const word = code.fixed(symbol)
+    writer.write(bit.reverse(word.base, word.extra), word.extra)
+}
+
+fn length(count: usize) -> usize {
+    early count == 258 => 285
+    let symbol: usize = 257
+    loop {
+        early code.length(symbol + 1).base > count => break
+        symbol += 1
+    }
+    symbol
+}
+
+fn distance(span: usize) -> usize {
+    let symbol: usize = 0
+    loop {
+        early symbol == 29 || code.distance(symbol + 1).base > span => break
+        symbol += 1
+    }
+    symbol
+}
+
+fn pair(writer: &var bit.Writer, count: usize, span: usize) -> bool {
+    const symbol = length(count)
+    const word = code.length(symbol)
+    early !fixed(writer, symbol) || !writer.write(count - word.base, word.extra) => false
+    const index = distance(span)
+    const offset = code.distance(index)
+    writer.write(bit.reverse(index, 5), 5) && writer.write(span - offset.base, offset.extra)
+}
+
+fn match(writer: &var bit.Writer, count: usize, span: usize) -> Option<usize> {
+    early !pair(writer, count, span) => Option.none
+    Option.some(count)
+}
+
+pub fn compress(input: &[u8], out: &var [u8]) -> Option<usize> {
+    let writer = bit.Writer { bytes: out, at: 0, used: 0 }
+    early !writer.write(3, 3) => Option.none
+    let table: [usize; 512] = [0; 512]
+    let source = Source { input, at: 0, table: &var table }
+    loop {
+        early source.at == input.len() => break
+        const count = source.emit(&var writer)?
+        source.at += count
+    }
+    early !fixed(&var writer, 256) => Option.none
+    Option.some(writer.size())
+}

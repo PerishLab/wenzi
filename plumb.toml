@@ -13,6 +13,10 @@ note = "Workspace manifest for simplex.workspace/v1."
 name = [".gitattributes"]
 note = "Git attribute policy."
 
+[[layout.file]]
+name = ["README.md"]
+note = "Package overview, pure-memory codec matrix, and usage guide for perish/wenzi."
+
 [identity]
 ns = "wenzi"
 
@@ -26,5 +30,5 @@ lemmas = ["wenzi"]
 [release.specs]
 source = "https://specs.wenzi.perish.uk"
 version = "v0.0.1"
-issue = 3
-generation = "6a01e9f89e516414cdec855fea85384c3e76f6def26e69a5caf1a74771a5697b"
+issue = 4
+generation = "be92427e8cb2555c2ee1cd0acfe91f051d368e3ede2a7714c51ac9f02487595c"
