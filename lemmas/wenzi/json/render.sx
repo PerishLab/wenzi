@@ -1,0 +1,141 @@
+import wenzi.json.{scan, tree}
+import wenzi.order
+
+enum Escape: u8 {
+    plain = 0
+    quote = 34
+    reverse = 92
+    backspace = 98
+    feed = 102
+    newline = 110
+    line = 114
+    tab = 116
+}
+
+bucket escaped(byte: u8) -> Escape on byte {
+    34 => Escape.quote
+    92 => Escape.reverse
+    8 => Escape.backspace
+    12 => Escape.feed
+    10 => Escape.newline
+    13 => Escape.line
+    9 => Escape.tab
+    _ => Escape.plain
+}
+
+view Page {
+    document: &tree.Document
+}
+
+fn byte(value: u8, slot: &var order.Slot) -> bool {
+    order.store(slot, 1, value.into<u64>())
+}
+
+fn fits(count: usize, slot: &order.Slot) -> bool {
+    slot.at <= slot.bytes.len() && count <= slot.bytes.len() - slot.at
+}
+
+fn copy(bytes: &[u8], slot: &var order.Slot) -> bool {
+    early !fits(bytes.len(), slot) => false
+    for index in 0..bytes.len() {
+        slot.bytes[slot.at + index] = bytes[index]
+    }
+    slot.at += bytes.len()
+    true
+}
+
+fn word(text: Text, slot: &var order.Slot, count: usize) -> bool {
+    early !fits(count, slot) => false
+    const start = slot.at
+    const end = text.write(slot.bytes, start)
+    slot.at = end
+    end - start == count
+}
+
+fn hex(value: u8) -> u8 {
+    early value < 10 => value + 48
+    value + 87
+}
+
+fn control(value: u8) -> [u8; 6] {
+    [92, 117, 48, 48, hex(value >> 4), hex(value & 15)]
+}
+
+fn glyph(value: u8, slot: &var order.Slot) -> bool {
+    const short = escaped(value).raw()
+    early short != 0 => byte(92, slot) && byte(short, slot)
+    early value >= 32 => byte(value, slot)
+    const bytes = control(value)
+    copy(&bytes, slot)
+}
+
+fn quote(bytes: &[u8], slot: &var order.Slot) -> bool {
+    early !byte(34, slot) => false
+    for index in 0..bytes.len() {
+        early !glyph(bytes[index], slot) => false
+    }
+    byte(34, slot)
+}
+
+pub fn render(document: &tree.Document, slot: &var order.Slot) -> bool {
+    const start = slot.at
+    early Page { document }.value(1, slot) => true
+    slot.at = start
+    false
+}
+
+Page : Self {
+    fn value(self: &Self, index: usize, slot: &var order.Slot) -> bool {
+        switch self.document.node(index) {
+            Option.some(node) => self.emit(index, node, slot)
+            Option.none => false
+        }
+    }
+    fn emit(self: &Self, index: usize, node: tree.Node, slot: &var order.Slot) -> bool {
+        switch node.kind {
+            scan.Kind.string => quote(self.document.text(index), slot)
+            scan.Kind.number => copy(self.document.raw(index), slot)
+            scan.Kind.yes => word("true", slot, 4)
+            scan.Kind.no => word("false", slot, 5)
+            scan.Kind.null => word("null", slot, 4)
+            scan.Kind.array => self.list(node, slot, false)
+            scan.Kind.object => self.list(node, slot, true)
+            scan.Kind.end | scan.Kind.brace | scan.Kind.bracket | scan.Kind.colon | scan.Kind.comma => false
+        }
+    }
+    fn list(self: &Self, node: tree.Node, slot: &var order.Slot, object: bool) -> bool {
+        early !byte(opening(object), slot) => false
+        switch self.children(node.child, slot) {
+            Option.some(end) => byte(closing(object), slot)
+            Option.none => false
+        }
+    }
+    fn children(self: &Self, start: usize, slot: &var order.Slot) -> Option<usize> {
+        let child = start
+        loop {
+            early child == 0 => break
+            child = self.member(child, slot)?
+            early child != 0 && !byte(44, slot) => Option.none
+        }
+        Option.some(slot.at)
+    }
+    fn member(self: &Self, index: usize, slot: &var order.Slot) -> Option<usize> {
+        const node = self.document.node(index)?
+        early node.key != 0 && !self.name(node.key, slot) => Option.none
+        early !self.emit(index, node, slot) => Option.none
+        Option.some(node.next)
+    }
+    fn name(self: &Self, index: usize, slot: &var order.Slot) -> bool {
+        quote(self.document.text(index), slot) && byte(58, slot)
+    }
+}
+
+fn opening(object: bool) -> u8 {
+    early object => 123
+    91
+}
+
+fn closing(object: bool) -> u8 {
+    early object => 125
+    93
+}

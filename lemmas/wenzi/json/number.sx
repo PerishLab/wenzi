@@ -1,0 +1,190 @@
+pub view Source {
+    pub bytes: &[u8]
+}
+
+Source : Copy {}
+
+struct Parts {
+    start: usize
+    whole: usize
+    point: usize
+    end: usize
+}
+
+Parts : Copy {}
+
+Parts : Self {
+    fn decimal(self: Self) -> usize {
+        early self.point == self.whole => 0
+        self.point - self.whole - 1
+    }
+}
+
+struct Shift {
+    keep: usize
+    pad: usize
+}
+
+Shift : Copy {}
+
+fn grow(value: u64, digit: u8) -> Option<u64> {
+    const part = digit.into<u64>()
+    early value > (0xffffffffffffffff - part) / 10 => Option.none
+    Option.some(value * 10 + part)
+}
+
+fn cap(size: usize) -> usize {
+    early size < 20 => 20
+    size
+}
+
+fn digit(byte: u8) -> bool {
+    byte >= 48 && byte <= 57
+}
+
+Source : Self {
+    fn peek(self: Self, at: usize) -> u8 {
+        early at >= self.bytes.len() => 0
+        self.bytes[at]
+    }
+    fn digits(self: Self, start: usize) -> usize {
+        let at = start
+        loop {
+            early !digit(self.peek(at)) => break
+            at += 1
+        }
+        at
+    }
+    fn integral(self: Self, start: usize) -> Option<usize> {
+        const byte = self.peek(start)
+        early !digit(byte) => Option.none
+        early byte != 48 => Option.some(self.digits(start + 1))
+        early digit(self.peek(start + 1)) => Option.none
+        Option.some(start + 1)
+    }
+    fn decimal(self: Self, start: usize) -> Option<usize> {
+        early self.peek(start) != 46 => Option.some(start)
+        const first = start + 1
+        const end = self.digits(first)
+        early end == first => Option.none
+        Option.some(end)
+    }
+    fn exponent(self: Self, start: usize) -> Option<usize> {
+        early (self.peek(start) | 0x20) != 101 => Option.some(start)
+        const first = start + 1
+        const sign = self.peek(first)
+        early sign == 43 || sign == 45 => self.power(first + 1)
+        self.power(first)
+    }
+    fn power(self: Self, first: usize) -> Option<usize> {
+        const end = self.digits(first)
+        early end == first => Option.none
+        Option.some(end)
+    }
+    fn parts(self: Self, start: usize) -> Option<Parts> {
+        const first = self.sign(start)
+        const whole = self.integral(first)?
+        const point = self.decimal(whole)?
+        const end = self.exponent(point)?
+        Option.some(Parts { start: first, whole, point, end })
+    }
+    pub fn measure(self: Self, start: usize) -> Option<usize> {
+        const parts = self.parts(start)?
+        Option.some(parts.end)
+    }
+    pub fn whole(self: Self) -> Option<u64> {
+        const value = self.integer()?
+        early self.peek(0) == 45 && value != 0 => Option.none
+        Option.some(value)
+    }
+    pub fn signed(self: Self) -> Option<i64> {
+        const value = self.integer()?
+        early self.peek(0) == 45 => negative(value)
+        early value > 0x7fffffffffffffff => Option.none
+        Option.some(value.as<i64>())
+    }
+    fn integer(self: Self) -> Option<u64> {
+        const parts = self.parts(0)?
+        early parts.end != self.bytes.len() => Option.none
+        early self.zero(parts) => Option.some(0)
+        const shift = self.shift(parts)?
+        const kept = self.collect(parts, shift.keep)?
+        expand(kept, shift.pad)
+    }
+    fn zero(self: Self, parts: Parts) -> bool {
+        for index in parts.start..parts.point {
+            const byte = self.bytes[index]
+            early byte > 48 => false
+        }
+        true
+    }
+    fn shift(self: Self, parts: Parts) -> Option<Shift> {
+        const integral = parts.whole - parts.start
+        const decimal = parts.decimal()
+        early parts.point == parts.end => Option.some(Shift { keep: integral, pad: 0 })
+        const first = parts.point + 1
+        const sign = self.bytes[first]
+        const at = first + offset(sign)
+        const power = self.amount(at, parts.end)?
+        early sign == 45 => shrink(integral, power)
+        Option.some(extend(integral, decimal, power))
+    }
+    fn amount(self: Self, first: usize, end: usize) -> Option<usize> {
+        const bound = cap(self.bytes.len())
+        let value: usize = 0
+        for index in first..end {
+            const digit = (self.bytes[index] - 48).into<usize>()
+            early value > (bound - digit) / 10 => Option.none
+            value = value * 10 + digit
+        }
+        Option.some(value)
+    }
+    fn collect(self: Self, parts: Parts, keep: usize) -> Option<u64> {
+        let value: u64 = 0
+        let count: usize = 0
+        for index in parts.start..parts.point {
+            const byte = self.bytes[index]
+            early byte == 46 => continue
+            const digit = byte - 48
+            early count >= keep && digit != 0 => Option.none
+            early count >= keep => continue
+            value = grow(value, digit)?
+            count += 1
+        }
+        Option.some(value)
+    }
+    fn sign(self: Self, start: usize) -> usize {
+        early self.peek(start) == 45 => start + 1
+        start
+    }
+}
+
+fn expand(value: u64, pad: usize) -> Option<u64> {
+    early pad > 19 => Option.none
+    let result = value
+    for index in 0..pad {
+        result = grow(result, 0)?
+    }
+    Option.some(result)
+}
+
+fn negative(value: u64) -> Option<i64> {
+    early value > 0x8000000000000000 => Option.none
+    early value == 0 => Option.some(0)
+    Option.some(0 - (value - 1).as<i64>() - 1)
+}
+
+fn shrink(integral: usize, power: usize) -> Option<Shift> {
+    early power > integral => Option.none
+    Option.some(Shift { keep: integral - power, pad: 0 })
+}
+
+fn extend(integral: usize, decimal: usize, power: usize) -> Shift {
+    early power < decimal => Shift { keep: integral + power, pad: 0 }
+    Shift { keep: integral + decimal, pad: power - decimal }
+}
+
+fn offset(sign: u8) -> usize {
+    early sign == 43 || sign == 45 => 1
+    0
+}

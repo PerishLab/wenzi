@@ -1,0 +1,110 @@
+pub view Source {
+    pub bytes: &[u8]
+}
+
+Source : Copy {}
+
+pub struct Step {
+    pub value: u32
+    pub end: usize
+}
+
+fn digit(byte: u8) -> Option<u32> {
+    early byte >= 48 && byte <= 57 => Option.some((byte - 48).into<u32>())
+    const lower = byte | 0x20
+    early lower >= 97 && lower <= 102 => Option.some((lower - 87).into<u32>())
+    Option.none
+}
+
+enum Escape: u32 {
+    invalid = 0
+    quote = 34
+    slash = 47
+    reverse = 92
+    backspace = 8
+    feed = 12
+    newline = 10
+    line = 13
+    tab = 9
+}
+
+bucket escaped(byte: u8) -> Escape on byte {
+    34 => Escape.quote
+    92 => Escape.reverse
+    47 => Escape.slash
+    98 => Escape.backspace
+    102 => Escape.feed
+    110 => Escape.newline
+    114 => Escape.line
+    116 => Escape.tab
+    _ => Escape.invalid
+}
+
+fn narrow(byte: u8) -> usize {
+    early byte < 0xf0 => 3
+    4
+}
+
+fn width(byte: u8) -> usize {
+    early byte < 0xc2 || byte > 0xf4 => 0
+    early byte < 0xe0 => 2
+    narrow(byte)
+}
+
+fn minimum(count: usize) -> u32 {
+    early count == 2 => 0x80
+    early count == 3 => 0x800
+    0x10000
+}
+
+Source : Self {
+    fn quad(self: Self, start: usize) -> Option<u32> {
+        early self.bytes.len() - start < 4 => Option.none
+        let value: u32 = 0
+        for index in start..start + 4 {
+            value = (value << 4) | digit(self.bytes[index])?
+        }
+        Option.some(value)
+    }
+    fn pair(self: Self, start: usize, high: u32) -> Option<Step> {
+        early self.bytes.len() - start < 6 => Option.none
+        early self.bytes[start] != 92 || self.bytes[start + 1] != 117 => Option.none
+        const low = self.quad(start + 2)?
+        early low < 0xdc00 || low > 0xdfff => Option.none
+        const value = 0x10000 + ((high - 0xd800) << 10) + (low - 0xdc00)
+        Option.some(Step { value, end: start + 6 })
+    }
+    fn unicode(self: Self, start: usize) -> Option<Step> {
+        const value = self.quad(start)?
+        const end = start + 4
+        early value >= 0xd800 && value <= 0xdbff => self.pair(end, value)
+        early value >= 0xdc00 && value <= 0xdfff => Option.none
+        Option.some(Step { value, end })
+    }
+    pub fn escape(self: Self, start: usize) -> Option<Step> {
+        early start >= self.bytes.len() => Option.none
+        const byte = self.bytes[start]
+        const end = start + 1
+        early byte == 117 => self.unicode(end)
+        const value = escaped(byte).raw()
+        early value == 0 => Option.none
+        Option.some(Step { value, end })
+    }
+    pub fn raw(self: Self, start: usize) -> Option<Step> {
+        early start >= self.bytes.len() => Option.none
+        const byte = self.bytes[start]
+        early byte < 0x80 => Option.some(Step { value: byte.into<u32>(), end: start + 1 })
+        const count = width(byte)
+        early count == 0 || count > self.bytes.len() - start => Option.none
+        let value = (byte & (0x7f >> count.as<u8>())).into<u32>()
+        const end = start + count
+        for index in start + 1..end {
+            const part = self.bytes[index]
+            early (part & 0xc0) != 0x80 => Option.none
+            value = (value << 6) | (part & 0x3f).into<u32>()
+        }
+        early value < minimum(count) || value > 0x10ffff => Option.none
+        early value >= 0xd800 && value <= 0xdfff => Option.none
+        Option.some(Step { value, end })
+    }
+}
