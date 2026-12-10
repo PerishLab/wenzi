@@ -1,0 +1,73 @@
+import wenzi.order
+
+fn grow(value: u64, part: u8) -> Option<u64> {
+    const add = (part - 48).into<u64>()
+    early value > (0xffffffffffffffff - add) / 10 => Option.none
+    Option.some(value * 10 + add)
+}
+
+fn clamp(value: u64, minus: bool) -> Option<i64> {
+    early !minus && value > 0x7fffffffffffffff => Option.none
+    early !minus => Option.some(value.as<i64>())
+    early value > 0x8000000000000000 => Option.none
+    early value == 0 => Option.some(0)
+    Option.some(0 - (value - 1).as<i64>() - 1)
+}
+
+fn collect(bytes: &[u8], start: usize) -> Option<u64> {
+    early start >= bytes.len() => Option.none
+    const first = bytes[start]
+    early first < 48 || first > 57 => Option.none
+    early first == 48 && start + 1 < bytes.len() => Option.none
+    let value: u64 = (first - 48).into<u64>()
+    let under = false
+    for index in start + 1..bytes.len() {
+        const code = bytes[index]
+        early code == 95 && under => Option.none
+        const gap = code == 95
+        under = gap
+        early gap => continue
+        early code < 48 || code > 57 => Option.none
+        value = grow(value, code)?
+    }
+    early under => Option.none
+    Option.some(value)
+}
+
+pub fn signed(bytes: &[u8]) -> Option<i64> {
+    early bytes.len() == 0 => Option.none
+    const first = bytes[0]
+    early first == 45 => clamp(collect(bytes, 1)?, true)
+    early first == 43 => clamp(collect(bytes, 1)?, false)
+    clamp(collect(bytes, 0)?, false)
+}
+
+fn whole(value: i64) -> u64 {
+    early value >= 0 => value.as<u64>()
+    (0 - (value + 1)).as<u64>() + 1
+}
+
+fn emit(value: i64, slot: &var order.Slot) -> bool {
+    early value < 0 && !order.store(slot, 1, 45) => false
+    let rest = whole(value)
+    let digits: [u8; 20] = [0; 20]
+    let count: usize = 0
+    loop {
+        digits[count] = (rest % 10).as<u8>() + 48
+        rest = rest / 10
+        count += 1
+        early rest == 0 => break
+    }
+    for index in 0..count {
+        const byte = digits[count - 1 - index].into<u64>()
+        early !order.store(slot, 1, byte) => false
+    }
+    true
+}
+
+pub fn format(value: i64, slot: &var order.Slot) -> bool {
+    const start = slot.at
+    early emit(value, slot) => true
+    slot.at = start
+    false
+}
