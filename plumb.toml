@@ -29,6 +29,4 @@ lemmas = ["wenzi"]
 
 [release.specs]
 source = "https://specs.wenzi.perish.uk"
-version = "v0.0.1"
-issue = 4
-generation = "be92427e8cb2555c2ee1cd0acfe91f051d368e3ede2a7714c51ac9f02487595c"
+version = "v0.1.0"
