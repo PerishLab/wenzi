@@ -1,0 +1,259 @@
+import wenzi.json.scalar
+import wenzi.order
+
+pub view Source {
+    pub bytes: &[u8]
+}
+
+Source : Copy {}
+
+pub struct Span {
+    pub end: usize
+    pub escaped: bool
+}
+
+Span : Copy {}
+
+enum Escape: u32 {
+    invalid = 0
+    quote = 34
+    reverse = 92
+    backspace = 8
+    feed = 12
+    newline = 10
+    line = 13
+    tab = 9
+}
+
+bucket escaped(byte: u8) -> Escape on byte {
+    34 => Escape.quote
+    92 => Escape.reverse
+    98 => Escape.backspace
+    102 => Escape.feed
+    110 => Escape.newline
+    114 => Escape.line
+    116 => Escape.tab
+    _ => Escape.invalid
+}
+
+enum Short: u8 {
+    plain = 0
+    quote = 34
+    reverse = 92
+    backspace = 98
+    feed = 102
+    newline = 110
+    line = 114
+    tab = 116
+}
+
+bucket encoded(byte: u8) -> Short on byte {
+    34 => Short.quote
+    92 => Short.reverse
+    8 => Short.backspace
+    12 => Short.feed
+    10 => Short.newline
+    13 => Short.line
+    9 => Short.tab
+    _ => Short.plain
+}
+
+pub fn valid(byte: u8) -> bool {
+    early byte == 9 => true
+    byte >= 32 && byte != 127
+}
+
+pub fn key(byte: u8) -> bool {
+    early byte >= 97 && byte <= 122 => true
+    early byte >= 65 && byte <= 90 => true
+    early byte >= 48 && byte <= 57 => true
+    byte == 45 || byte == 95
+}
+
+pub fn bare(bytes: &[u8]) -> bool {
+    early bytes.len() == 0 => false
+    for index in 0..bytes.len() {
+        early !key(bytes[index]) => false
+    }
+    true
+}
+
+fn width(value: u32) -> usize {
+    early value < 0x80 => 1
+    early value < 0x800 => 2
+    early value < 0x10000 => 3
+    4
+}
+
+fn lead(value: u32, count: usize) -> u8 {
+    const shift = ((count - 1) * 6).as<u32>()
+    const top = (value >> shift).as<u8>()
+    early count == 2 => 0xc0 | top
+    early count == 3 => 0xe0 | top
+    0xf0 | top
+}
+
+fn emit(value: u32, slot: &var order.Slot) -> bool {
+    const count = width(value)
+    early slot.at > slot.bytes.len() || count > slot.bytes.len() - slot.at => false
+    early count == 1 => order.store(slot, 1, value.into<u64>())
+    slot.bytes[slot.at] = lead(value, count)
+    for index in 1..count {
+        const shift = ((count - index - 1) * 6).as<u32>()
+        slot.bytes[slot.at + index] = 0x80 | ((value >> shift) & 0x3f).as<u8>()
+    }
+    slot.at += count
+    true
+}
+
+fn digit(value: u8) -> u8 {
+    const low = value & 15
+    early low < 10 => low + 48
+    low + 87
+}
+
+fn glyph(value: u8, slot: &var order.Slot) -> bool {
+    const short = encoded(value).raw()
+    early short != 0 => order.store(slot, 1, 92) && order.store(slot, 1, short.into<u64>())
+    early value >= 32 && value != 127 => order.store(slot, 1, value.into<u64>())
+    const control: [u8; 6] = [92, 117, 48, 48, digit(value >> 4), digit(value)]
+    Source { bytes: &control }.put(slot)
+}
+
+fn hex(byte: u8) -> Option<u32> {
+    early byte >= 48 && byte <= 57 => Option.some((byte - 48).into<u32>())
+    early byte >= 65 && byte <= 70 => Option.some((byte - 55).into<u32>())
+    early byte >= 97 && byte <= 102 => Option.some((byte - 87).into<u32>())
+    Option.none
+}
+
+fn push(value: u32, wrap: bool, slot: &var order.Slot) -> bool {
+    early !wrap => emit(value, slot)
+    early value < 128 => glyph(value.as<u8>(), slot)
+    emit(value, slot)
+}
+
+Source : Self {
+    pub fn put(self: Self, slot: &var order.Slot) -> bool {
+        const count = self.bytes.len()
+        early slot.at > slot.bytes.len() || count > slot.bytes.len() - slot.at => false
+        for index in 0..count {
+            slot.bytes[slot.at + index] = self.bytes[index]
+        }
+        slot.at += count
+        true
+    }
+    fn frame(self: Self, slot: &var order.Slot) -> bool {
+        early !order.store(slot, 1, 34) => false
+        for index in 0..self.bytes.len() {
+            early !glyph(self.bytes[index], slot) => false
+        }
+        order.store(slot, 1, 34)
+    }
+    pub fn quote(self: Self, slot: &var order.Slot) -> bool {
+        const start = slot.at
+        early self.frame(slot) => true
+        slot.at = start
+        false
+    }
+    pub fn label(self: Self, slot: &var order.Slot) -> bool {
+        early bare(self.bytes) => self.put(slot)
+        self.quote(slot)
+    }
+    fn code(self: Self, start: usize, count: usize) -> Option<scalar.Step> {
+        early start > self.bytes.len() || self.bytes.len() - start < count => Option.none
+        let value: u32 = 0
+        for index in start..start + count {
+            value = (value << 4) | hex(self.bytes[index])?
+        }
+        early value > 0x10ffff => Option.none
+        early value >= 0xd800 && value <= 0xdfff => Option.none
+        Option.some(scalar.Step { value, end: start + count })
+    }
+    fn escape(self: Self, start: usize) -> Option<scalar.Step> {
+        early start >= self.bytes.len() => Option.none
+        const code = self.bytes[start]
+        const next = start + 1
+        early code == 117 => self.code(next, 4)
+        early code == 85 => self.code(next, 8)
+        const value = escaped(code).raw()
+        early value == 0 => Option.none
+        Option.some(scalar.Step { value, end: next })
+    }
+    fn step(self: Self, at: usize) -> Option<scalar.Step> {
+        const code = self.bytes[at]
+        early !valid(code) => Option.none
+        early code == 92 => self.escape(at + 1)
+        scalar.Source { bytes: self.bytes }.raw(at)
+    }
+    pub fn measure(self: Self, start: usize) -> Option<Span> {
+        let at = start
+        let has = false
+        loop {
+            early at >= self.bytes.len() => Option.none
+            const code = self.bytes[at]
+            early code == 34 => break
+            has = has || code == 92
+            const item = self.step(at)?
+            at = item.end
+        }
+        Option.some(Span { end: at + 1, escaped: has })
+    }
+    pub fn plain(self: Self, start: usize) -> Option<usize> {
+        let at = start
+        loop {
+            early at >= self.bytes.len() => Option.none
+            const code = self.bytes[at]
+            early code == 39 => break
+            early !valid(code) => Option.none
+            const item = scalar.Source { bytes: self.bytes }.raw(at)?
+            at = item.end
+        }
+        Option.some(at + 1)
+    }
+    fn simple(self: Self) -> Option<bool> {
+        early self.bytes.len() == 0 => Option.some(false)
+        let at: usize = 0
+        loop {
+            early at == self.bytes.len() => break
+            early self.bytes[at] == 34 => Option.none
+            const next = self.step(at)?
+            early next.value >= 128 || !key(next.value.as<u8>()) => Option.some(false)
+            at = next.end
+        }
+        Option.some(true)
+    }
+    fn write(self: Self, slot: &var order.Slot, wrap: bool) -> Option<usize> {
+        early wrap && !order.store(slot, 1, 34) => Option.none
+        let at: usize = 0
+        loop {
+            early at == self.bytes.len() => break
+            early self.bytes[at] == 34 => Option.none
+            const next = self.step(at)?
+            early !push(next.value, wrap, slot) => Option.none
+            at = next.end
+        }
+        early wrap && !order.store(slot, 1, 34) => Option.none
+        Option.some(slot.at)
+    }
+    fn run(self: Self, slot: &var order.Slot, wrap: bool) -> bool {
+        const start = slot.at
+        early start > slot.bytes.len() => false
+        switch self.write(slot, wrap) {
+            Option.some(end) => end >= start
+            Option.none => {
+                slot.at = start
+                false
+            }
+        }
+    }
+    pub fn decode(self: Self, slot: &var order.Slot) -> bool {
+        self.run(slot, false)
+    }
+    pub fn name(self: Self, slot: &var order.Slot) -> bool {
+        switch self.simple() {
+            Option.some(flag) => self.run(slot, !flag)
+            Option.none => false
+        }
+    }
+}

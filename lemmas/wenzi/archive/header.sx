@@ -1,0 +1,171 @@
+import wenzi.archive.path
+
+pub const block: usize = 512
+pub const ceiling: u64 = 0x1ffffffff
+const mark: [u8; 8] = [117, 115, 116, 97, 114, 0, 48, 48]
+
+pub struct Meta {
+    pub prefix: usize
+    pub name: usize
+    pub size: u64
+    pub mode: u64
+    pub stamp: u64
+}
+
+Meta : Copy {}
+
+view Frame {
+    bytes: &var [u8]
+}
+
+pub fn padded(size: usize) -> Option<usize> {
+    const rest = size % block
+    early rest == 0 => Option.some(size)
+    const pad = block - rest
+    early size > 0xffffffffffffffff - pad => Option.none
+    Option.some(size + pad)
+}
+
+pub fn blank(bytes: &[u8]) -> bool {
+    early bytes.len() != block => false
+    for index in 0..block {
+        early bytes[index] != 0 => false
+    }
+    true
+}
+
+fn masked(index: usize, byte: u8) -> u64 {
+    early index >= 148 && index < 156 => 32
+    byte.into<u64>()
+}
+
+pub fn sum(bytes: &[u8]) -> u64 {
+    let total: u64 = 0
+    for index in 0..block {
+        total += masked(index, bytes[index])
+    }
+    total
+}
+
+fn digits(bytes: &[u8]) -> Option<u64> {
+    let at: usize = 0
+    loop {
+        early at >= bytes.len() || bytes[at] != 32 => break
+        at += 1
+    }
+    const start = at
+    let value: u64 = 0
+    loop {
+        early at >= bytes.len() => break
+        const byte = bytes[at]
+        early byte == 0 || byte == 32 => break
+        early byte < 48 || byte > 55 => Option.none
+        early value > 0x1fffffffffffffff => Option.none
+        value = (value << 3) | (byte - 48).into<u64>()
+        at += 1
+    }
+    early at == start => Option.none
+    for index in at..bytes.len() {
+        const byte = bytes[index]
+        early byte != 0 && byte != 32 => Option.none
+    }
+    Option.some(value)
+}
+
+fn length(bytes: &[u8]) -> usize {
+    for index in 0..bytes.len() {
+        early bytes[index] == 0 => index
+    }
+    bytes.len()
+}
+
+fn field(bytes: &[u8]) -> Option<usize> {
+    const end = length(bytes)
+    for index in end..bytes.len() {
+        early bytes[index] != 0 => Option.none
+    }
+    Option.some(end)
+}
+
+fn magic(bytes: &[u8]) -> bool {
+    for index in 0..8 {
+        early bytes[257 + index] != mark[index] => false
+    }
+    true
+}
+
+fn mode(execute: bool) -> u64 {
+    early execute => 493
+    420
+}
+
+Frame : Self {
+    fn clear(self: &var Self) {
+        for index in 0..block {
+            self.bytes[index] = 0
+        }
+    }
+    fn place(self: &var Self, start: usize, source: &[u8]) {
+        for index in 0..source.len() {
+            self.bytes[start + index] = source[index]
+        }
+    }
+    fn octal(self: &var Self, start: usize, width: usize, value: u64) -> bool {
+        let rest = value
+        for index in 0..width {
+            const offset = start + width - 1 - index
+            self.bytes[offset] = (rest & 7).as<u8>() + 48
+            rest = rest >> 3
+        }
+        early rest != 0 => false
+        self.bytes[start + width] = 0
+        true
+    }
+    fn seal(self: &var Self) -> bool {
+        const check = sum(&self.bytes[..block])
+        early !self.octal(148, 6, check) => false
+        self.bytes[155] = 32
+        true
+    }
+    fn build(self: &var Self, name: &[u8], parts: path.Split, size: u64) -> bool {
+        self.clear()
+        self.place(0, &name[parts.start..])
+        self.place(345, &name[..parts.prefix])
+        early !self.octal(108, 7, 0) || !self.octal(116, 7, 0) => false
+        early !self.octal(124, 11, size) || !self.octal(136, 11, 0) => false
+        self.bytes[156] = 48
+        self.place(257, &mark)
+        true
+    }
+}
+
+pub fn write(name: &[u8], size: u64, execute: bool, target: &var [u8]) -> bool {
+    early target.len() != block || size > ceiling => false
+    const parts = switch path.split(name) {
+        Option.some(parts) => parts
+        Option.none => path.Split { prefix: 0, start: 1 }
+    }
+    early parts.start > name.len() || (parts.start == 1 && parts.prefix == 0) => false
+    let frame = Frame { bytes: target }
+    early !frame.build(name, parts, size) => false
+    early !frame.octal(100, 7, mode(execute)) => false
+    frame.seal()
+}
+
+pub fn read(bytes: &[u8]) -> Option<Meta> {
+    early bytes.len() != block => Option.none
+    early !magic(bytes) => Option.none
+    const check = digits(&bytes[148..156])?
+    early check != sum(bytes) => Option.none
+    const kind = bytes[156]
+    early kind != 48 && kind != 0 => Option.none
+    const bits = digits(&bytes[100..108])?
+    digits(&bytes[108..116])?
+    digits(&bytes[116..124])?
+    const size = digits(&bytes[124..136])?
+    const time = digits(&bytes[136..148])?
+    const name = field(&bytes[..100])?
+    const prefix = field(&bytes[345..500])?
+    early !path.check(&bytes[345..345 + prefix], &bytes[..name]) => Option.none
+    Option.some(Meta { prefix, name, size, mode: bits, stamp: time })
+}

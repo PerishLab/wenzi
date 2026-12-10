@@ -1,0 +1,224 @@
+import wenzi.archive.header
+import wenzi.json.tree
+import wenzi.order
+import wenzi.toml.text
+
+pub enum Kind: u8 {
+    file = 0
+    end = 1
+    invalid = 2
+}
+
+pub view Item {
+    pub kind: Kind
+    pub prefix: &[u8]
+    pub name: &[u8]
+    pub data: &[u8]
+    pub mode: u64
+    pub stamp: u64
+}
+
+Item : Copy {}
+
+pub struct Reader {
+    pub at: usize
+}
+
+Reader : Copy {}
+
+struct Span {
+    start: usize
+    end: usize
+    joined: bool
+}
+
+Span : Copy {}
+
+pub struct Record {
+    name: Span
+    data: Span
+    pub mode: u64
+    pub stamp: u64
+}
+
+Record : Copy {}
+
+pub view Archive {
+    source: &[u8]
+    records: &[Record]
+    scratch: &[u8]
+    good: bool
+}
+
+Archive : Copy {}
+
+struct Size {
+    records: usize
+    bytes: usize
+    good: bool
+}
+
+view Arena {
+    source: &[u8]
+    records: &var [Record]
+    scratch: &var [u8]
+    count: usize
+    used: usize
+}
+
+pub fn blank() -> Record {
+    const empty = Span { start: 0, end: 0, joined: false }
+    Record { name: empty, data: empty, mode: 0, stamp: 0 }
+}
+
+fn zeros(bytes: &[u8]) -> bool {
+    early bytes.len() < 1024 || bytes.len() % header.block != 0 => false
+    for index in 0..bytes.len() {
+        early bytes[index] != 0 => false
+    }
+    true
+}
+
+fn bare(source: &[u8], kind: Kind) -> Item {
+    const empty = &source[..0]
+    Item { kind, prefix: empty, name: empty, data: empty, mode: 0, stamp: 0 }
+}
+
+Item : Self {
+    pub fn execute(self: Self) -> bool {
+        (self.mode & 0x49) != 0
+    }
+    pub fn path(self: Self, slot: &var order.Slot) -> bool {
+        const start = slot.at
+        early self.prefix.len() == 0 => text.Source { bytes: self.name }.put(slot)
+        const head = text.Source { bytes: self.prefix }.put(slot)
+        const body = head && order.store(slot, 1, 47) && text.Source { bytes: self.name }.put(slot)
+        early body => true
+        slot.at = start
+        false
+    }
+}
+
+Reader : Self {
+    fn done(self: &var Self, source: &[u8]) -> Item {
+        early !zeros(&source[self.at..]) => bare(source, Kind.invalid)
+        self.at = source.len()
+        bare(source, Kind.end)
+    }
+    fn step(self: &var Self, source: &[u8], block: &[u8]) -> Option<header.Meta> {
+        const meta = header.read(block)?
+        const size = meta.size.as<usize>()
+        early size.into<u64>() != meta.size => Option.none
+        const span = header.padded(size)?
+        const start = self.at + header.block
+        early span > source.len() - start => Option.none
+        self.at = start + span
+        Option.some(meta)
+    }
+    pub fn next(self: &var Self, source: &[u8]) -> Item {
+        early self.at > source.len() || source.len() - self.at < header.block => bare(source, Kind.invalid)
+        const base = self.at
+        const block = &source[base..base + header.block]
+        early header.blank(block) => self.done(source)
+        switch self.step(source, block) {
+            Option.some(meta) => {
+                const start = base + header.block
+                const size = meta.size.as<usize>()
+                const prefix = &block[345..345 + meta.prefix]
+                const name = &block[..meta.name]
+                const data = &source[start..start + size]
+                Item { kind: Kind.file, prefix, name, data, mode: meta.mode, stamp: meta.stamp }
+            }
+            Option.none => bare(source, Kind.invalid)
+        }
+    }
+}
+
+Archive : Self {
+    pub fn valid(self: &Self) -> bool {
+        self.good
+    }
+    pub fn count(self: &Self) -> usize {
+        self.records.len()
+    }
+    fn name(self: &Self, span: Span) -> &[u8] {
+        early span.joined => &self.scratch[span.start..span.end]
+        &self.source[span.start..span.end]
+    }
+    pub fn path(self: &Self, index: usize) -> &[u8] {
+        early !self.good || index >= self.records.len() => &self.source[..0]
+        self.name(self.records[index].name)
+    }
+    pub fn data(self: &Self, index: usize) -> &[u8] {
+        early !self.good || index >= self.records.len() => &self.source[..0]
+        const span = self.records[index].data
+        &self.source[span.start..span.end]
+    }
+    pub fn execute(self: &Self, index: usize) -> Option<bool> {
+        early !self.good || index >= self.records.len() => Option.none
+        Option.some((self.records[index].mode & 0x49) != 0)
+    }
+    pub fn mode(self: &Self, index: usize) -> Option<u64> {
+        early !self.good || index >= self.records.len() => Option.none
+        Option.some(self.records[index].mode)
+    }
+    pub fn stamp(self: &Self, index: usize) -> Option<u64> {
+        early !self.good || index >= self.records.len() => Option.none
+        Option.some(self.records[index].stamp)
+    }
+    fn unique(self: &Self, span: Span) -> bool {
+        const path = self.name(span)
+        for index in 0..self.records.len() {
+            const other = self.name(self.records[index].name)
+            early tree.compare(other, path) == 0 => false
+        }
+        true
+    }
+}
+
+Arena : Self {
+    fn clean(self: &Self, span: Span) -> bool {
+        const archive = Archive { source: self.source, records: &self.records[..self.count], scratch: &self.scratch[..self.used], good: true }
+        archive.unique(span)
+    }
+    fn store(self: &var Self, start: usize, item: Item) -> Option<Span> {
+        early item.prefix.len() == 0 => Option.some(Span { start, end: start + item.name.len(), joined: false })
+        const base = self.used
+        let slot = order.Slot { bytes: &var self.scratch, at: base }
+        early !item.path(&var slot) => Option.none
+        const end = slot.at
+        self.used = end
+        Option.some(Span { start: base, end, joined: true })
+    }
+    fn finish(self: &var Self) -> Option<Size> {
+        const source = self.source
+        let reader = Reader { at: 0 }
+        loop {
+            const start = reader.at
+            const item = reader.next(source)
+            early item.kind == Kind.invalid => Option.none
+            early item.kind == Kind.end => break
+            early self.count >= self.records.len() => Option.none
+            const name = self.store(start, item)?
+            early !self.clean(name) => Option.none
+            const body = start + header.block
+            const data = Span { start: body, end: body + item.data.len(), joined: false }
+            self.records[self.count] = Record { name, data, mode: item.mode, stamp: item.stamp }
+            self.count += 1
+        }
+        Option.some(Size { records: self.count, bytes: self.used, good: true })
+    }
+}
+
+fn fill(source: &[u8], records: &var [Record], scratch: &var [u8]) -> Size {
+    let arena = Arena { source, records, scratch, count: 0, used: 0 }
+    switch arena.finish() {
+        Option.some(size) => size
+        Option.none => Size { records: 0, bytes: 0, good: false }
+    }
+}
+
+pub fn unpack(source: &[u8], records: &var [Record], scratch: &var [u8]) -> Archive {
+    const size = fill(source, &var records, &var scratch)
+    Archive { source, records: &records[..size.records], scratch: &scratch[..size.bytes], good: size.good }
+}

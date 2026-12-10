@@ -1,0 +1,56 @@
+pub struct Split {
+    pub prefix: usize
+    pub start: usize
+}
+
+Split : Copy {}
+
+fn dot(bytes: &[u8], start: usize, end: usize) -> bool {
+    const length = end - start
+    early length == 1 && bytes[start] == 46 => true
+    length == 2 && bytes[start] == 46 && bytes[start + 1] == 46
+}
+
+fn segment(bytes: &[u8], start: usize, end: usize) -> bool {
+    early end <= start => false
+    !dot(bytes, start, end)
+}
+
+pub fn valid(bytes: &[u8]) -> bool {
+    early bytes.len() == 0 => false
+    early bytes[0] == 47 || bytes[bytes.len() - 1] == 47 => false
+    let start: usize = 0
+    for index in 0..bytes.len() {
+        const byte = bytes[index]
+        early byte == 0 || byte == 92 => false
+        early byte != 47 => continue
+        early !segment(bytes, start, index) => false
+        start = index + 1
+    }
+    segment(bytes, start, bytes.len())
+}
+
+fn bound(size: usize) -> usize {
+    early size > 155 => 155
+    size
+}
+
+pub fn split(bytes: &[u8]) -> Option<Split> {
+    early !valid(bytes) => Option.none
+    early bytes.len() <= 100 => Option.some(Split { prefix: 0, start: 0 })
+    early bytes.len() > 256 => Option.none
+    let index = bound(bytes.len() - 1)
+    loop {
+        early index == 0 => Option.none
+        const tail = bytes.len() - index - 1
+        early bytes[index] == 47 && tail <= 100 => break
+        index -= 1
+    }
+    Option.some(Split { prefix: index, start: index + 1 })
+}
+
+pub fn check(prefix: &[u8], name: &[u8]) -> bool {
+    early !valid(name) => false
+    early prefix.len() == 0 => true
+    valid(prefix)
+}

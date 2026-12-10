@@ -15,6 +15,8 @@ Wenzi（正式封域 / Standing Bailiwick，`Project #19 · Simplex · Ecosystem
 - **Hex**：位于 `lemmas/wenzi/hex.sx`，提供无查表纯算术小写十六进制编码（`encode`）与大小写不敏感解码（`decode`），显式拒绝奇数长度、目标切片容量不足及非十六进制字节。
 - **Base**：位于 `lemmas/wenzi/base.sx`，基于 `Format`（`standard`、`web`、`padded`）提供标准 Base64（RFC 4648 Section 4）与 URL 安全 Base64URL（RFC 4648 Section 5，无填充与规范填充）编解码，严格拒绝非法长度、流中填充符、越界字符、目标容量不足及尾部未用填充位非零的非规范编码。
 - **JSON** 提供 RFC 8259 的纯内存扫描、结构化查询和确定性序列化，位于 `lemmas/wenzi/json/`。`scan.Scanner.next` 按输入字节区间逐个返回词法记号，以 `Kind.end` 标记输入结束。`tree.parse` 使用调用方的节点与解码缓冲区，结果由 `Document.valid` 判定，根节点编号为 `1`。`node`、`item` 和 `find` 查询结构，`raw` 借用原始数字字节，`text` 借用原始或解码后的字符串字节。`number.Source` 的 `signed` 和 `whole` 提取可精确表示的 `i64` 与 `u64`。解析校验 UTF-8 与 UTF-16 代理对，拒绝同一对象中解码后重复的键，并限制容器嵌套为 64 层。`render.render` 写入调用方的 `order.Slot`，逐层按键的 UTF-8 字节排序，使用最短字符串转义并保留数字原始拼写。
+- **TOML**：位于 `lemmas/wenzi/toml/`，提供面向 `simplex.toml` / `seal.toml` / `plumb.toml` 配置子集的纯内存解析、结构化查询与规范渲染。`tree.parse` 使用调用方的节点与解码缓冲区，接受注释、LF/CRLF 换行、根键与 `[table]`/`[table.subtable]` 表头、裸键与引号键、布尔值、`i64` 十进制整数（支持 `_` 分隔并拒绝前导零与悬挂下划线）、基本字符串（支持 `\"`、`\\`、`\b`、`\f`、`\n`、`\r`、`\t`、`\uXXXX`、`\UXXXXXXXX` 并拒绝非法 UTF-8/代理码位与未转义控制字符）、字面字符串以及多行同质字符串数组，严格拒绝同表重键、重复表头、未闭合结构、缺失 `=` 与行尾尾随杂项。`render.render` 写入调用方的 `order.Slot`，先按 UTF-8 字典序输出根键，再按规范表路径与表内键排序输出 LF 规范文本并保证解析往返一致。
+- **Archive**：位于 `lemmas/wenzi/archive/`，提供零宿主 I/O 的确定性 POSIX `ustar`（`tar`）打包与严格解包。`pack.pack` 校验所有相对 POSIX 路径（拒绝空路径、前导/尾随 `/`、`\`、NUL、`.`/`..` 路径段、重复路径及超出 `prefix` 155B + `/` + `name` 100B 拆分上限），按 UTF-8 路径字典序确定性排列条目并输出 `mtime = 0`（`"00000000000\0"`）、规范 `mode`（`0000644`/`0000755`）、零化 `uid`/`gid` 与精确 512 字节 `ustar` 校验和头部及双零块终止符。`unpack.Reader` 与 `unpack.unpack` 逐块核验 `ustar\000` 魔数、无符号字节校验和、常规文件类型位（拒绝硬链接/符号链接/设备节点等）、路径安全、负载与补齐边界以及双零块结尾。
 
 ## Invariants
 

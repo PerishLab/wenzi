@@ -1,0 +1,89 @@
+import wenzi.order
+import wenzi.toml.{number, text, tree}
+
+view Page {
+    document: &tree.Document
+}
+
+fn write(value: Text, count: usize, slot: &var order.Slot) -> bool {
+    early slot.at > slot.bytes.len() || count > slot.bytes.len() - slot.at => false
+    const start = slot.at
+    const end = value.write(slot.bytes, start)
+    slot.at = end
+    end - start == count
+}
+
+pub fn render(document: &tree.Document, slot: &var order.Slot) -> bool {
+    early !document.valid() => false
+    const start = slot.at
+    switch Page { document }.emit(slot) {
+        Option.some(end) => end >= start
+        Option.none => {
+            slot.at = start
+            false
+        }
+    }
+}
+
+Page : Self {
+    fn emit(self: &Self, slot: &var order.Slot) -> Option<usize> {
+        const root = self.document.node(1)?
+        early root.kind != tree.Kind.table => Option.none
+        self.entries(root.child, slot)?
+        let wrote = root.child != 0
+        let current = root.next
+        loop {
+            early current == 0 => break
+            const node = self.document.node(current)?
+            early wrote && !order.store(slot, 1, 10) => Option.none
+            self.table(node, slot)?
+            wrote = true
+            current = node.next
+        }
+        Option.some(slot.at)
+    }
+    fn table(self: &Self, node: tree.Node, slot: &var order.Slot) -> Option<usize> {
+        early !order.store(slot, 1, 91) => Option.none
+        early !text.Source { bytes: self.document.text(node.key) }.put(slot) => Option.none
+        early !order.store(slot, 1, 93) || !order.store(slot, 1, 10) => Option.none
+        self.entries(node.child, slot)
+    }
+    fn entries(self: &Self, start: usize, slot: &var order.Slot) -> Option<usize> {
+        let current = start
+        loop {
+            early current == 0 => break
+            const node = self.document.node(current)?
+            early !text.Source { bytes: self.document.text(node.key) }.label(slot) => Option.none
+            early !write(" = ", 3, slot) => Option.none
+            early !self.value(current, node, slot) => Option.none
+            early !order.store(slot, 1, 10) => Option.none
+            current = node.next
+        }
+        Option.some(slot.at)
+    }
+    fn value(self: &Self, index: usize, node: tree.Node, slot: &var order.Slot) -> bool {
+        switch node.kind {
+            tree.Kind.text => text.Source { bytes: self.document.text(index) }.quote(slot)
+            tree.Kind.whole => number.format(node.value, slot)
+            tree.Kind.yes => write("true", 4, slot)
+            tree.Kind.no => write("false", 5, slot)
+            tree.Kind.list => self.list(node.child, slot)
+            tree.Kind.none | tree.Kind.table => false
+        }
+    }
+    fn list(self: &Self, start: usize, slot: &var order.Slot) -> bool {
+        early !order.store(slot, 1, 91) => false
+        let current = start
+        loop {
+            early current == 0 => break
+            early !text.Source { bytes: self.document.text(current) }.quote(slot) => false
+            const next = switch self.document.node(current) {
+                Option.some(node) => node.next
+                Option.none => 0
+            }
+            early next != 0 && !write(", ", 2, slot) => false
+            current = next
+        }
+        order.store(slot, 1, 93)
+    }
+}

@@ -1,0 +1,190 @@
+import wenzi.json.scalar
+import wenzi.order
+import wenzi.toml.text
+
+pub enum Kind: u8 {
+    end = 0
+    bare = 1
+    string = 2
+    plain = 3
+    yes = 4
+    no = 5
+    whole = 6
+    array = 7
+}
+
+pub struct Token {
+    pub kind: Kind
+    pub start: usize
+    pub end: usize
+    pub escaped: bool
+}
+
+Token : Copy {}
+
+pub struct Scanner {
+    pub at: usize
+}
+
+Scanner : Copy {}
+
+fn blank(byte: u8) -> bool {
+    byte == 32 || byte == 9
+}
+
+fn stop(byte: u8) -> bool {
+    early blank(byte) || byte == 10 || byte == 13 => true
+    byte == 35 || byte == 44 || byte == 93
+}
+
+fn kind(bytes: &[u8]) -> Kind {
+    early bytes == "true" => Kind.yes
+    early bytes == "false" => Kind.no
+    Kind.whole
+}
+
+fn part(source: &[u8], token: Token, slot: &var order.Slot) -> bool {
+    const raw = &source[token.start..token.end]
+    early !token.escaped => text.Source { bytes: raw }.label(slot)
+    text.Source { bytes: raw }.name(slot)
+}
+
+Scanner : Self {
+    pub fn space(self: &var Self, source: &[u8]) {
+        loop {
+            early self.at >= source.len() => break
+            early !blank(source[self.at]) => break
+            self.at += 1
+        }
+    }
+    fn note(self: &var Self, source: &[u8]) -> Option<usize> {
+        self.at += 1
+        loop {
+            early self.at >= source.len() => break
+            const byte = source[self.at]
+            early byte == 10 || byte == 13 => break
+            early !text.valid(byte) => Option.none
+            const step = scalar.Source { bytes: source }.raw(self.at)?
+            self.at = step.end
+        }
+        Option.some(self.at)
+    }
+    fn advance(self: &var Self, count: usize) -> Option<bool> {
+        self.at += count
+        Option.some(true)
+    }
+    fn line(self: &var Self, source: &[u8]) -> Option<bool> {
+        early self.at >= source.len() => Option.some(false)
+        const byte = source[self.at]
+        early byte == 10 => self.advance(1)
+        early byte != 13 => Option.some(false)
+        early self.at + 1 >= source.len() || source[self.at + 1] != 10 => Option.none
+        self.advance(2)
+    }
+    fn tail(self: &var Self, source: &[u8]) -> Option<bool> {
+        self.note(source)?
+        self.line(source)
+    }
+    fn step(self: &var Self, source: &[u8]) -> Option<bool> {
+        self.space(source)
+        early self.at >= source.len() => Option.some(false)
+        early source[self.at] == 35 => self.tail(source)
+        self.line(source)
+    }
+    pub fn blank(self: &var Self, source: &[u8]) -> Option<usize> {
+        loop {
+            const moved = self.step(source)?
+            early !moved => break
+        }
+        Option.some(self.at)
+    }
+    fn close(self: &var Self, source: &[u8]) -> Option<usize> {
+        self.note(source)?
+        early self.at >= source.len() => Option.some(self.at)
+        early !self.line(source)? => Option.none
+        Option.some(self.at)
+    }
+    pub fn finish(self: &var Self, source: &[u8]) -> Option<usize> {
+        self.space(source)
+        early self.at >= source.len() => Option.some(self.at)
+        early source[self.at] == 35 => self.close(source)
+        early !self.line(source)? => Option.none
+        Option.some(self.at)
+    }
+    pub fn expect(self: &var Self, source: &[u8], byte: u8) -> bool {
+        early self.at >= source.len() || source[self.at] != byte => false
+        self.at += 1
+        true
+    }
+    pub fn string(self: &var Self, source: &[u8]) -> Option<Token> {
+        early self.at >= source.len() => Option.none
+        const byte = source[self.at]
+        early byte == 34 => self.quote(source)
+        early byte == 39 => self.plain(source)
+        Option.none
+    }
+    fn quote(self: &var Self, source: &[u8]) -> Option<Token> {
+        const start = self.at + 1
+        const span = text.Source { bytes: source }.measure(start)?
+        self.at = span.end
+        Option.some(Token { kind: Kind.string, start, end: span.end - 1, escaped: span.escaped })
+    }
+    fn plain(self: &var Self, source: &[u8]) -> Option<Token> {
+        const start = self.at + 1
+        const end = text.Source { bytes: source }.plain(start)?
+        self.at = end
+        Option.some(Token { kind: Kind.plain, start, end: end - 1, escaped: false })
+    }
+    pub fn key(self: &var Self, source: &[u8]) -> Option<Token> {
+        early self.at >= source.len() => Option.none
+        const byte = source[self.at]
+        early byte == 34 || byte == 39 => self.string(source)
+        early !text.key(byte) => Option.none
+        const start = self.at
+        loop {
+            early self.at >= source.len() => break
+            early !text.key(source[self.at]) => break
+            self.at += 1
+        }
+        Option.some(Token { kind: Kind.bare, start, end: self.at, escaped: false })
+    }
+    fn open(self: &var Self) -> Option<Token> {
+        const start = self.at
+        self.at += 1
+        Option.some(Token { kind: Kind.array, start, end: self.at, escaped: false })
+    }
+    pub fn value(self: &var Self, source: &[u8]) -> Option<Token> {
+        early self.at >= source.len() => Option.none
+        const byte = source[self.at]
+        early byte == 34 || byte == 39 => self.string(source)
+        early byte == 91 => self.open()
+        const start = self.at
+        loop {
+            early self.at >= source.len() => break
+            early stop(source[self.at]) => break
+            self.at += 1
+        }
+        early self.at == start => Option.none
+        const kind = kind(&source[start..self.at])
+        Option.some(Token { kind, start, end: self.at, escaped: false })
+    }
+    pub fn header(self: &var Self, source: &[u8], slot: &var order.Slot) -> Option<Token> {
+        early !self.expect(source, 91) => Option.none
+        self.space(source)
+        const first = self.key(source)?
+        self.space(source)
+        early first.kind == Kind.bare && self.expect(source, 93) => Option.some(first)
+        const base = slot.at
+        early !part(source, first, slot) => Option.none
+        loop {
+            early self.expect(source, 93) => break
+            early !self.expect(source, 46) => Option.none
+            self.space(source)
+            const next = self.key(source)?
+            early !order.store(slot, 1, 46) => Option.none
+            early !part(source, next, slot) => Option.none
+            self.space(source)
+        }
+        Option.some(Token { kind: Kind.string, start: base, end: slot.at, escaped: true })
+    }
+}
