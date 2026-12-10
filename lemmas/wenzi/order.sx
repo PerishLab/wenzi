@@ -11,11 +11,23 @@ pub view Slot {
 }
 
 fn legal(width: usize) -> bool {
-    width == 1 || width == 2 || width == 4 || width == 8
+    early width == 1 || width == 2 => true
+    width == 4 || width == 8
 }
 
 fn fits(total: usize, at: usize, width: usize) -> bool {
     legal(width) && at <= total && width <= total - at
+}
+
+fn narrow(width: usize) -> u64 {
+    early width == 1 => 0xff
+    0xffff
+}
+
+fn ceiling(width: usize) -> u64 {
+    early width <= 2 => narrow(width)
+    early width == 4 => 0xffffffff
+    0xffffffffffffffff
 }
 
 pub fn little(cursor: Cursor, width: usize) -> Option<u64> {
@@ -41,6 +53,7 @@ pub fn big(cursor: Cursor, width: usize) -> Option<u64> {
 
 pub fn store(slot: &var Slot, width: usize, value: u64) -> bool {
     early !fits(slot.bytes.len(), slot.at, width) => false
+    early value > ceiling(width) => false
     let rest: u64 = value
     for index in 0..width {
         slot.bytes[slot.at + index] = rest.as<u8>()
@@ -52,6 +65,7 @@ pub fn store(slot: &var Slot, width: usize, value: u64) -> bool {
 
 pub fn network(slot: &var Slot, width: usize, value: u64) -> bool {
     early !fits(slot.bytes.len(), slot.at, width) => false
+    early value > ceiling(width) => false
     let rest: u64 = value
     for index in 0..width {
         const target = slot.at + width - 1 - index

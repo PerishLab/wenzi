@@ -5,11 +5,6 @@ path = "lemmas/*"
 anchor = ["simplex.toml"]
 note = "Reusable zero-host-I/O byte and structured data codec Lemmas."
 
-[[layout.seat]]
-path = "tools"
-anchor = ["guard.sx"]
-note = "Repository-private .sx verification tools, run by name."
-
 [[layout.file]]
 name = ["simplex.toml"]
 note = "Workspace manifest for simplex.workspace/v1."
@@ -27,3 +22,9 @@ authority = "https://releases.wenzi.perish.uk"
 [release.simplex]
 registry = "perish"
 lemmas = ["wenzi"]
+
+[release.specs]
+source = "https://specs.wenzi.perish.uk"
+version = "v0.0.1"
+issue = 1
+generation = "c1e9dde13260a96058b64e52451c097e6d9522c48a2ee09ead725256b06d962f"

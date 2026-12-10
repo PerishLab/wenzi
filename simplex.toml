@@ -1,4 +1,3 @@
 schema = "simplex.workspace/v1"
 lemmas = ["wenzi"]
-tools = ["guard"]
 terms = ["wenzi"]

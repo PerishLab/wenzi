@@ -8,9 +8,12 @@
 
 ## Responsibility
 
-Wenzi（正式封域 / Standing Bailiwick，`Project #19 · Simplex · Ecosystem`）拥有面向纯 `.sx` 的零宿主 I/O 字节序与结构化数据编解码 Lemma `perish/wenzi`。根 `simplex.toml`（`simplex.workspace/v1`）声明 `lemmas/wenzi` 成员与仓内私有核验工具 `tools/guard.sx`；公开坐标经 Wharf 受控发布至 `https://simplex.perish.uk/perish/wenzi/<x.y.z>/<channel>/{source.tar, seal.toml}`，发行元数据归档于 `https://releases.wenzi.perish.uk`。
+Wenzi（正式封域 / Standing Bailiwick，`Project #19 · Simplex · Ecosystem`）拥有面向纯 `.sx` 的零宿主 I/O 字节序与结构化数据编解码 Lemma `perish/wenzi`。根 `simplex.toml`（`simplex.workspace/v1`）声明 `lemmas/wenzi` 成员；公开坐标经 Wharf 受控发布至 `https://simplex.perish.uk/perish/wenzi/<x.y.z>/<channel>/{source.tar, seal.toml}`，发行元数据归档于 `https://releases.wenzi.perish.uk`，外部核验规范通过 `plumb.toml` `[release.specs]` 指向 `https://specs.wenzi.perish.uk`。
 
 - **Order**：位于 `lemmas/wenzi/order.sx`，基于只读切片游标 `Cursor` 与可变切片槽位 `Slot` 提供显式宽度（`1`、`2`、`4`、`8` 字节）的小端（`little` / `store`）与大端网络序（`big` / `network`）有界无溢出整数读写，越界或非法宽度显式返回 `Option.none` 或 `false`。
+- **Compact**：位于 `lemmas/wenzi/compact.sx`，基于 `Reader` 与 `Writer` 视图提供无符号 `LEB128`（`u64`，上限 10 字节并拒绝截断、超 10 字节序列及第 10 字节 `> 0x01` 溢出）、有符号 ZigZag（`fold` / `expand`）与有符号 `LEB128`（`i64`）以及 QUIC 变长整数（RFC 9000 Section 16，1/2/4/8 字节大端前缀，最大 62 位）的纯内存编解码。
+- **Hex**：位于 `lemmas/wenzi/hex.sx`，提供无查表纯算术小写十六进制编码（`encode`）与大小写不敏感解码（`decode`），显式拒绝奇数长度、目标切片容量不足及非十六进制字节。
+- **Base**：位于 `lemmas/wenzi/base.sx`，基于 `Format`（`standard`、`web`、`padded`）提供标准 Base64（RFC 4648 Section 4）与 URL 安全 Base64URL（RFC 4648 Section 5，无填充与规范填充）编解码，严格拒绝非法长度、流中填充符、越界字符、目标容量不足及尾部未用填充位非零的非规范编码。
 
 ## Invariants
 
@@ -28,7 +31,7 @@ Wenzi（正式封域 / Standing Bailiwick，`Project #19 · Simplex · Ecosystem
 
 ## Authorities
 
-- [plumb.toml](plumb.toml) 与 `simplex.toml`：仓库骨架席位声明、封域身份（`ns = "wenzi"`）、Wharf 纯 Lemma 发布配置（`https://releases.wenzi.perish.uk`）及 `simplex.workspace/v1` 成员清单。
+- [plumb.toml](plumb.toml) 与 `simplex.toml`：仓库骨架席位声明、封域身份（`ns = "wenzi"`）、Wharf 纯 Lemma 发布配置（`https://releases.wenzi.perish.uk`）、外部规范来源 `[release.specs]`（`https://specs.wenzi.perish.uk`）及 `simplex.workspace/v1` 成员清单。
 - `lemmas/wenzi/simplex.toml`：`perish/wenzi` 四元组 Lemma 清单（`simplex.lemma/v1`）。
 - 生态规划归于 [Project #19 (`Simplex · Ecosystem`)](https://github.com/orgs/PerishLab/projects/19)；边界变更、编解码扩展与验收统一记录于 `PerishLab/wenzi` GitHub Issues 与 pull requests。
 
@@ -36,13 +39,14 @@ Wenzi（正式封域 / Standing Bailiwick，`Project #19 · Simplex · Ecosystem
 
 日常验证通过已安装的 `simplex` 驱动、`ectropy` 与 `plumb` 执行：
 ```sh
+simplex format --check
 simplex build --verify
-simplex guard
 simplex seal lemmas/wenzi
+simplex specs <specs-dir>
 ectropy .
 plumb doctor .
 ```
-提交与推送前须跑通 `simplex guard`、`simplex seal lemmas/wenzi`、`ectropy .` 及 `plumb guard`。
+提交与推送前须跑通 `simplex format --check`、`simplex build --verify`、`simplex seal lemmas/wenzi`、`simplex specs <specs-dir>`、`ectropy .` 及 `plumb doctor .`。
 
 ## Exit
 
