@@ -1,3 +1,43 @@
+const table: [u8; 32] = [
+    48,
+    49,
+    50,
+    51,
+    52,
+    53,
+    54,
+    55,
+    56,
+    57,
+    97,
+    98,
+    99,
+    100,
+    101,
+    102,
+    48,
+    49,
+    50,
+    51,
+    52,
+    53,
+    54,
+    55,
+    56,
+    57,
+    97,
+    98,
+    99,
+    100,
+    101,
+    102,
+]
+
+view Buffer {
+    input: &[u8]
+    output: &var [u8]
+}
+
 fn digit(half: u8) -> u8 {
     const high = (half + 6) >> 4
     48 + half + high * 39
@@ -10,12 +50,73 @@ fn value(byte: u8) -> u8 {
     255
 }
 
+Buffer : Self {
+    fn wide(self: &var Self) -> usize {
+        const zero = u8x32.splat(0)
+        const digits = u8x32.from(table) ^ zero
+        const mask = u8x32.splat(15) ^ zero
+        let at: usize = 0
+        loop {
+            early self.input.len() - at < 32 => break
+            const raw = u8x32.load(self.input, at)
+            const upper = (raw.as<u32x8>() >> 4).as<u8x32>() & mask
+            const lower = raw & mask
+            const high = digits.shuffle(upper)
+            const low = digits.shuffle(lower)
+            const first = high.zip(low)
+            const second = high.weave(low)
+            const left = u8x32.pair(first.low(), second.low())
+            const right = u8x32.pair(first.high(), second.high())
+            const target = at * 2
+            left.store(self.output, target)
+            right.store(self.output, target + 32)
+            at += 32
+        }
+        at
+    }
+    fn unpack(self: &var Self, count: usize) -> Option<usize> {
+        const zero = u8x32.splat(0)
+        const base = u8x32.splat(48) ^ zero
+        const ten = u8x32.splat(10) ^ zero
+        const case = u8x32.splat(32) ^ zero
+        const alpha = u8x32.splat(97) ^ zero
+        const six = u8x32.splat(6) ^ zero
+        const mask = u8x32.splat(15) ^ zero
+        const nine = u8x32.splat(9) ^ zero
+        let at: usize = 0
+        loop {
+            early count - at < 32 => break
+            const source = at * 2
+            const first = u8x32.load(self.input, source)
+            const second = u8x32.load(self.input, source + 32)
+            const left = u8x32.pair(first.low(), second.low())
+            const right = u8x32.pair(first.high(), second.high())
+            const even = left.unzip(right)
+            const odd = left.odd(right)
+            const high = (even - base).less(ten)
+            const upper = ((even | case) - alpha).less(six)
+            const low = (odd - base).less(ten)
+            const lower = ((odd | case) - alpha).less(six)
+            const valid = (high | upper) & (low | lower)
+            early !valid.all() => Option.none
+            const top = (even & mask) + (upper & nine)
+            const bottom = (odd & mask) + (lower & nine)
+            const packed = (top.as<u32x8>() << 4).as<u8x32>() | bottom
+            packed.store(self.output, at)
+            at += 32
+        }
+        Option.some(at)
+    }
+}
+
 pub fn encode(input: &[u8], output: &var [u8]) -> Option<usize> {
     early input.len() > output.len() / 2 => Option.none
-    for index in 0..input.len() {
+    let buffer = Buffer { input, output }
+    const start = buffer.wide()
+    for index in start..input.len() {
         const byte = input[index]
-        output[index * 2] = digit(byte >> 4)
-        output[index * 2 + 1] = digit(byte & 15)
+        buffer.output[index * 2] = digit(byte >> 4)
+        buffer.output[index * 2 + 1] = digit(byte & 15)
     }
     Option.some(input.len() * 2)
 }
@@ -24,11 +125,13 @@ pub fn decode(input: &[u8], output: &var [u8]) -> Option<usize> {
     early (input.len() & 1) != 0 => Option.none
     const count = input.len() / 2
     early count > output.len() => Option.none
-    for index in 0..count {
+    let buffer = Buffer { input, output }
+    const start = buffer.unpack(count)?
+    for index in start..count {
         const high = value(input[index * 2])
         const low = value(input[index * 2 + 1])
         early (high | low) >= 16 => Option.none
-        output[index] = (high << 4) | low
+        buffer.output[index] = (high << 4) | low
     }
     Option.some(count)
 }

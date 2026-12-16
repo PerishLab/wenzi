@@ -2,6 +2,8 @@ import wenzi.archive.{header, path}
 import wenzi.json.tree
 import wenzi.order
 
+const capacity: usize = 1024
+
 pub struct Span {
     pub start: usize
     pub end: usize
@@ -35,8 +37,24 @@ fn grow(total: usize, add: usize) -> Option<usize> {
     Option.some(total + add)
 }
 
+fn clear(count: usize, slot: &var order.Slot) -> bool {
+    const zero = u8x32.splat(0)
+    let at: usize = 0
+    loop {
+        early count - at < 32 => break
+        zero.store(slot.bytes, slot.at + at)
+        at += 32
+    }
+    for index in at..count {
+        slot.bytes[slot.at + index] = 0
+    }
+    slot.at += count
+    true
+}
+
 fn zero(count: usize, slot: &var order.Slot) -> bool {
     early slot.at > slot.bytes.len() || count > slot.bytes.len() - slot.at => false
+    early count >= 32 => clear(count, slot)
     for index in 0..count {
         slot.bytes[slot.at + index] = 0
     }
@@ -44,9 +62,27 @@ fn zero(count: usize, slot: &var order.Slot) -> bool {
     true
 }
 
-fn trail(count: usize, slot: &var order.Slot) -> Option<usize> {
-    early !zero(count, slot) => Option.none
-    Option.some(slot.at)
+fn bulk(body: &[u8], slot: &var order.Slot) {
+    const size = body.len()
+    let at: usize = 0
+    loop {
+        early size - at < 32 => break
+        u8x32.load(body, at).store(slot.bytes, slot.at + at)
+        at += 32
+    }
+    for index in at..size {
+        slot.bytes[slot.at + index] = body[index]
+    }
+    slot.at += size
+}
+
+fn copy(body: &[u8], slot: &var order.Slot) {
+    const size = body.len()
+    early size >= 32 => bulk(body, slot)
+    for index in 0..size {
+        slot.bytes[slot.at + index] = body[index]
+    }
+    slot.at += size
 }
 
 fn bounds(span: Span, limit: usize) -> bool {
@@ -70,6 +106,60 @@ Source : Self {
         }
         true
     }
+    fn compare(self: &Self, left: u32, right: u32) -> i64 {
+        tree.compare(self.name(left.into<usize>()), self.name(right.into<usize>()))
+    }
+    fn sift(self: &Self, order: &var [u32], start: usize, end: usize) {
+        let root = start
+        loop {
+            const left = root * 2 + 1
+            early left >= end => break
+            const right = left + 1
+            const best = pick(right < end && self.compare(order[right], order[left]) > 0, right, left)
+            early self.compare(order[best], order[root]) <= 0 => break
+            const hold = order[root]
+            order[root] = order[best]
+            order[best] = hold
+            root = best
+        }
+    }
+    fn sort(self: &Self, order: &var [u32], count: usize) {
+        for index in 0..count {
+            order[index] = index.as<u32>()
+        }
+        let start = count / 2
+        loop {
+            early start == 0 => break
+            start -= 1
+            self.sift(order, start, count)
+        }
+        let end = count
+        loop {
+            early end <= 1 => break
+            end -= 1
+            const hold = order[0]
+            order[0] = order[end]
+            order[end] = hold
+            self.sift(order, 0, end)
+        }
+    }
+    fn prepare(self: &Self, order: &var [u32]) -> Option<usize> {
+        early !self.valid() => Option.none
+        const count = self.entries.len()
+        self.sort(order, count)
+        let total: usize = 1024
+        for step in 0..count {
+            const current = order[step].into<usize>()
+            early step > 0 && self.compare(order[step - 1], order[step]) == 0 => Option.none
+            path.split(self.name(current))?
+            const size = self.body(current).len()
+            early size.into<u64>() > header.ceiling => Option.none
+            const span = header.padded(size)?
+            total = grow(total, header.block)?
+            total = grow(total, span)?
+        }
+        Option.some(total)
+    }
     fn unique(self: &Self) -> bool {
         for left in 0..self.entries.len() {
             for right in left + 1..self.entries.len() {
@@ -78,7 +168,7 @@ Source : Self {
         }
         true
     }
-    pub fn measure(self: &Self) -> Option<usize> {
+    fn slow(self: &Self) -> Option<usize> {
         early !self.valid() || !self.unique() => Option.none
         let total: usize = 1024
         for index in 0..self.entries.len() {
@@ -90,6 +180,11 @@ Source : Self {
             total = grow(total, span)?
         }
         Option.some(total)
+    }
+    pub fn measure(self: &Self) -> Option<usize> {
+        early self.entries.len() > capacity => self.slow()
+        let order: [u32; 1024] = [0; 1024]
+        self.prepare(&var order)
     }
     fn lesser(self: &Self, left: usize, right: usize) -> usize {
         early tree.compare(self.name(left), self.name(right)) < 0 => left
@@ -125,25 +220,33 @@ Source : Self {
         const size = body.len()
         early !header.write(name, size.into<u64>(), execute, &var slot.bytes[start..start + header.block]) => false
         slot.at += header.block
-        for offset in 0..size {
-            slot.bytes[slot.at + offset] = body[offset]
-        }
-        slot.at += size
+        copy(body, slot)
         const rest = size % header.block
         early rest == 0 => true
         zero(header.block - rest, slot)
     }
-    fn write(self: &Self, slot: &var order.Slot) -> Option<usize> {
-        const total = self.measure()?
+    fn large(self: &Self, slot: &var order.Slot) -> Option<usize> {
+        const total = self.slow()?
         early slot.at > slot.bytes.len() || total > slot.bytes.len() - slot.at => Option.none
-        early self.entries.len() == 0 => trail(1024, slot)
         let current = self.lowest()
         for step in 0..self.entries.len() {
             early !self.emit(current, slot) => Option.none
             early step + 1 >= self.entries.len() => break
             current = self.after(self.name(current))?
         }
-        trail(1024, slot)
+        early !zero(1024, slot) => Option.none
+        Option.some(slot.at)
+    }
+    fn write(self: &Self, slot: &var order.Slot) -> Option<usize> {
+        early self.entries.len() > capacity => self.large(slot)
+        let order: [u32; 1024] = [0; 1024]
+        const total = self.prepare(&var order)?
+        early slot.at > slot.bytes.len() || total > slot.bytes.len() - slot.at => Option.none
+        for step in 0..self.entries.len() {
+            early !self.emit(order[step].into<usize>(), slot) => Option.none
+        }
+        early !zero(1024, slot) => Option.none
+        Option.some(slot.at)
     }
 }
 

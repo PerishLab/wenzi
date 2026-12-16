@@ -1,4 +1,5 @@
 import wenzi.order
+import wenzi.toml.glyph
 
 fn grow(value: u64, part: u8) -> Option<u64> {
     const add = (part - 48).into<u64>()
@@ -14,14 +15,36 @@ fn clamp(value: u64, minus: bool) -> Option<i64> {
     Option.some(0 - (value - 1).as<i64>() - 1)
 }
 
-fn collect(bytes: &[u8], start: usize) -> Option<u64> {
-    early start >= bytes.len() => Option.none
+fn fast(bytes: &[u8], start: usize) -> Option<u64> {
+    const total = bytes.len()
     const first = bytes[start]
     early first < 48 || first > 57 => Option.none
-    early first == 48 && start + 1 < bytes.len() => Option.none
+    early first == 48 && start + 1 < total => Option.none
     let value: u64 = (first - 48).into<u64>()
     let under = false
-    for index in start + 1..bytes.len() {
+    for index in start + 1..total {
+        const code = bytes[index]
+        early code == 95 && under => Option.none
+        const gap = code == 95
+        under = gap
+        early gap => continue
+        early code < 48 || code > 57 => Option.none
+        value = value * 10 + (code - 48).into<u64>()
+    }
+    early under => Option.none
+    Option.some(value)
+}
+
+fn collect(bytes: &[u8], start: usize) -> Option<u64> {
+    const total = bytes.len()
+    early start >= total => Option.none
+    early total - start <= 18 => fast(bytes, start)
+    const first = bytes[start]
+    early first < 48 || first > 57 => Option.none
+    early first == 48 && start + 1 < total => Option.none
+    let value: u64 = (first - 48).into<u64>()
+    let under = false
+    for index in start + 1..total {
         const code = bytes[index]
         early code == 95 && under => Option.none
         const gap = code == 95
@@ -47,21 +70,39 @@ fn whole(value: i64) -> u64 {
     (0 - (value + 1)).as<u64>() + 1
 }
 
+fn single(rest: u64, digits: &var [u8], at: usize) -> usize {
+    digits[at - 1] = rest.as<u8>() + 48
+    at - 1
+}
+
+fn finish(rest: u64, digits: &var [u8], at: usize) -> usize {
+    early rest < 10 => single(rest, digits, at)
+    const pair = rest.as<u8>()
+    digits[at - 2] = pair / 10 + 48
+    digits[at - 1] = pair % 10 + 48
+    at - 2
+}
+
 fn emit(value: i64, slot: &var order.Slot) -> bool {
-    early value < 0 && !order.store(slot, 1, 45) => false
-    let rest = whole(value)
+    early value < 0 && !glyph.byte(45, slot) => false
     let digits: [u8; 20] = [0; 20]
-    let count: usize = 0
+    let rest = whole(value)
+    let at: usize = 20
     loop {
-        digits[count] = (rest % 10).as<u8>() + 48
-        rest = rest / 10
-        count += 1
-        early rest == 0 => break
+        early rest < 100 => break
+        const pair = (rest % 100).as<u8>()
+        rest = rest / 100
+        at -= 2
+        digits[at] = pair / 10 + 48
+        digits[at + 1] = pair % 10 + 48
     }
+    at = finish(rest, &var digits, at)
+    const count = 20 - at
+    early slot.at > slot.bytes.len() || count > slot.bytes.len() - slot.at => false
     for index in 0..count {
-        const byte = digits[count - 1 - index].into<u64>()
-        early !order.store(slot, 1, byte) => false
+        slot.bytes[slot.at + index] = digits[at + index]
     }
+    slot.at += count
     true
 }
 

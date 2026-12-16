@@ -28,39 +28,105 @@ pub struct Scanner {
 
 Scanner : Copy {}
 
-fn blank(byte: u8) -> bool {
-    byte == 32 || byte == 9
-}
-
-fn stop(byte: u8) -> bool {
-    early blank(byte) || byte == 10 || byte == 13 => true
-    byte == 35 || byte == 44 || byte == 93
-}
-
 fn kind(bytes: &[u8]) -> Kind {
-    early bytes == "true" => Kind.yes
-    early bytes == "false" => Kind.no
+    const first = bytes[0]
+    early first == 116 && bytes == "true" => Kind.yes
+    early first == 102 && bytes == "false" => Kind.no
     Kind.whole
 }
 
 fn part(source: &[u8], token: Token, slot: &var order.Slot) -> bool {
     const raw = &source[token.start..token.end]
+    early token.kind == Kind.bare => text.Source { bytes: raw }.put(slot)
     early !token.escaped => text.Source { bytes: raw }.label(slot)
     text.Source { bytes: raw }.name(slot)
 }
 
+view Bytes {
+    data: &[u8]
+}
+
+Bytes : Copy {}
+
+Bytes : Self {
+    fn spaces(self: Self, start: usize) -> usize {
+        const total = self.data.len()
+        const zero = u8x32.splat(0)
+        const blank = u8x32.splat(32) ^ zero
+        const tab = u8x32.splat(9) ^ zero
+        let at = start
+        loop {
+            early total - at < 32 => break
+            const chunk = u8x32.load(self.data, at)
+            const mask = (chunk.equal(blank) | chunk.equal(tab)).invert().mask()
+            early mask != 0 => at + mask.trailing().as<usize>()
+            at += 32
+        }
+        at
+    }
+    fn comment(self: Self, start: usize) -> usize {
+        const total = self.data.len()
+        const zero = u8x32.splat(0)
+        const low = u8x32.splat(32) ^ zero
+        const span = u8x32.splat(95) ^ zero
+        let at = start
+        loop {
+            early total - at < 32 => break
+            const chunk = u8x32.load(self.data, at)
+            const mask = (chunk - low).above(span).mask()
+            early mask != 0 => at + mask.trailing().as<usize>()
+            at += 32
+        }
+        at
+    }
+    fn rest(self: Self, start: usize) -> usize {
+        const total = self.data.len()
+        let at = start
+        loop {
+            early at >= total => break
+            const byte = self.data[at]
+            early byte != 32 && byte != 9 => break
+            at += 1
+        }
+        at
+    }
+    fn walk(self: Self, start: usize) -> usize {
+        const total = self.data.len()
+        let at = start
+        for step in 0..4 {
+            early at >= total => at
+            const byte = self.data[at]
+            early byte != 32 && byte != 9 => at
+            at += 1
+        }
+        early total - at >= 32 => self.rest(self.spaces(at))
+        self.rest(at)
+    }
+}
+
 Scanner : Self {
     pub fn space(self: &var Self, source: &[u8]) {
-        loop {
-            early self.at >= source.len() => break
-            early !blank(source[self.at]) => break
-            self.at += 1
-        }
+        early self.at < source.len() && (source[self.at] == 32 || source[self.at] == 9) => self.skip(source)
+    }
+    fn skip(self: &var Self, source: &[u8]) {
+        self.at = Bytes { data: source }.walk(self.at)
+    }
+    fn remark(self: &var Self, source: &[u8]) -> usize {
+        early source.len() - self.at >= 32 => Bytes { data: source }.comment(self.at)
+        self.at
     }
     fn note(self: &var Self, source: &[u8]) -> Option<usize> {
+        const total = source.len()
         self.at += 1
         loop {
-            early self.at >= source.len() => break
+            self.at = self.remark(source)
+            loop {
+                early self.at >= total => break
+                const current = source[self.at]
+                early current < 32 || current >= 127 => break
+                self.at += 1
+            }
+            early self.at >= total => break
             const byte = source[self.at]
             early byte == 10 || byte == 13 => break
             early !text.valid(byte) => Option.none
@@ -92,6 +158,7 @@ Scanner : Self {
         self.line(source)
     }
     pub fn blank(self: &var Self, source: &[u8]) -> Option<usize> {
+        early self.at < source.len() && source[self.at] > 35 => Option.some(self.at)
         loop {
             const moved = self.step(source)?
             early !moved => break
@@ -136,14 +203,15 @@ Scanner : Self {
         Option.some(Token { kind: Kind.plain, start, end: end - 1, escaped: false })
     }
     pub fn key(self: &var Self, source: &[u8]) -> Option<Token> {
-        early self.at >= source.len() => Option.none
+        const total = source.len()
+        early self.at >= total => Option.none
         const byte = source[self.at]
         early byte == 34 || byte == 39 => self.string(source)
         early !text.key(byte) => Option.none
         const start = self.at
+        self.at += 1
         loop {
-            early self.at >= source.len() => break
-            early !text.key(source[self.at]) => break
+            early self.at >= total || !text.key(source[self.at]) => break
             self.at += 1
         }
         Option.some(Token { kind: Kind.bare, start, end: self.at, escaped: false })
@@ -154,14 +222,18 @@ Scanner : Self {
         Option.some(Token { kind: Kind.array, start, end: self.at, escaped: false })
     }
     pub fn value(self: &var Self, source: &[u8]) -> Option<Token> {
-        early self.at >= source.len() => Option.none
+        const total = source.len()
+        early self.at >= total => Option.none
         const byte = source[self.at]
         early byte == 34 || byte == 39 => self.string(source)
         early byte == 91 => self.open()
         const start = self.at
         loop {
-            early self.at >= source.len() => break
-            early stop(source[self.at]) => break
+            early self.at >= total => break
+            const current = source[self.at]
+            early current == 32 || current == 9 => break
+            early current == 10 || current == 13 => break
+            early current == 35 || current == 44 || current == 93 => break
             self.at += 1
         }
         early self.at == start => Option.none
