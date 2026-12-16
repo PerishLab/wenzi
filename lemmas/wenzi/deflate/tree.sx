@@ -1,10 +1,27 @@
-import wenzi.deflate.bit
+import wenzi.deflate.{bit, code}
 
 pub const size: usize = 304
+pub const wide: usize = 1024
+pub const short: usize = 768
+pub const header: usize = 128
 
-fn measure(lengths: &[u8], counts: &var [u16]) -> Option<usize> {
+pub enum Role: u8 {
+    literal = 0
+    distance = 1
+    header = 2
+}
+
+struct Plan {
+    root: usize
+    role: Role
+    invalid: u32
+}
+
+Plan : Copy {}
+
+fn measure(lengths: &[u8], counts: &var [usize]) -> Option<usize> {
     let maximum: usize = 0
-    for width in 1..16 {
+    for width in 0..16 {
         counts[width] = 0
     }
     for symbol in 0..lengths.len() {
@@ -20,44 +37,176 @@ fn measure(lengths: &[u8], counts: &var [u16]) -> Option<usize> {
     Option.some(maximum)
 }
 
-fn space(counts: &[u16], width: usize) -> Option<usize> {
+fn space(counts: &[usize], width: usize) -> Option<usize> {
     let left: usize = 1
     for index in 1..(width + 1) {
         const slots = left * 2
-        const count = counts[index].into<usize>()
+        const count = counts[index]
         early count > slots => Option.none
         left = slots - count
     }
     Option.some(left)
 }
 
-fn offsets(counts: &[u16]) -> [usize; 16] {
-    let starts: [usize; 16] = [16; 16]
-    for width in 2..16 {
-        starts[width] = starts[width - 1] + counts[width - 1].into<usize>()
+fn starts(counts: &[usize]) -> [usize; 16] {
+    let codes: [usize; 16] = [0; 16]
+    let current: usize = 0
+    for width in 1..16 {
+        current = (current + counts[width - 1]) << 1
+        codes[width] = current
     }
-    starts
+    codes
+}
+
+Role : Self {
+    fn literal(symbol: usize, width: usize) -> u32 {
+        early symbol < 256 => (symbol.as<u32>() << 8) | width.as<u32>()
+        early symbol == 256 => 0x80000000 | width.as<u32>()
+        const valid = symbol <= 285
+        early !valid => 0xc0000000
+        const word = code.length(symbol)
+        0x40000000 | (word.base.as<u32>() << 16) | (word.extra.as<u32>() << 8) | width.as<u32>()
+    }
+    fn distance(symbol: usize, width: usize) -> u32 {
+        early symbol >= 30 => 0x80000000
+        const word = code.distance(symbol)
+        (word.base.as<u32>() << 16) | (word.extra.as<u32>() << 8) | width.as<u32>()
+    }
+    fn encode(self: Self, symbol: usize, width: usize) -> u32 {
+        switch self {
+            Role.literal => Role.literal(symbol, width)
+            Role.distance => Role.distance(symbol, width)
+            Role.header => (symbol.as<u32>() << 8) | width.as<u32>()
+        }
+    }
+}
+
+Plan : Self {
+    fn spread(table: &var [u32], start: usize, step: usize, entry: u32) -> bool {
+        let at = start
+        loop {
+            early at >= table.len() => break
+            table[at] = entry
+            at += step
+        }
+        true
+    }
+    fn link(self: Self, extra: &[u8], table: &var [u32]) -> Option<bool> {
+        const size = 1 << self.root
+        let free = size
+        for prefix in 0..size {
+            const inner = extra[prefix].into<usize>()
+            early inner == 0 => continue
+            const span = 1 << inner
+            early free + span > table.len() => Option.none
+            table[free..(free + span)].fill(self.invalid)
+            table[prefix] = self.invalid | (free.as<u32>() << 16) | (inner.as<u32>() << 8) | self.root.as<u32>()
+            free += span
+        }
+        Option.some(true)
+    }
+    fn lower(self: Self, lengths: &[u8], codes: &var [usize], table: &var [u32]) {
+        const mask = (1 << self.root) - 1
+        for symbol in 0..lengths.len() {
+            const width = lengths[symbol].into<usize>()
+            early width == 0 => continue
+            const value = codes[width]
+            codes[width] += 1
+            early width <= self.root => continue
+            const reversed = bit.reverse(value, width)
+            const prefix = reversed & mask
+            const entry = table[prefix]
+            const offset = ((entry >> 16) & 0x3fff).as<usize>()
+            const inner = ((entry >> 8) & 0xff).as<usize>()
+            const tail = width - self.root
+            const packed = self.role.encode(symbol, tail)
+            Plan.spread(&var table[offset..(offset + (1 << inner))], reversed >> self.root, 1 << tail, packed)
+        }
+    }
+    fn populate(self: Self, lengths: &[u8], counts: &[usize], table: &var [u32]) -> Option<bool> {
+        const size = 1 << self.root
+        const mask = size - 1
+        let codes = starts(counts)
+        let saved = codes
+        let extra: [u8; 512] = [0; 512]
+        let overflow = false
+        for symbol in 0..lengths.len() {
+            const width = lengths[symbol].into<usize>()
+            early width == 0 => continue
+            const value = codes[width]
+            codes[width] += 1
+            const reversed = (value.as<u64>().reverse() >> (64 - width).as<u64>()).as<usize>()
+            early width <= self.root && Plan.spread(&var table[..size], reversed, 1 << width, self.role.encode(symbol, width)) => continue
+            const prefix = reversed & mask
+            const need = (width - self.root).as<u8>()
+            extra[prefix] = pick(need > extra[prefix], need, extra[prefix])
+            overflow = true
+        }
+        early !overflow => Option.some(true)
+        const ready = self.link(&extra, table)?
+        early !ready => Option.none
+        self.lower(lengths, &var saved, table)
+        Option.some(true)
+    }
+    fn blank(self: Self, table: &var [u32]) -> Option<bool> {
+        table[..(1 << self.root)].fill(self.invalid)
+        Option.some(true)
+    }
+    fn build(self: Self, lengths: &[u8], table: &var [u32], sparse: bool) -> Option<bool> {
+        const size = 1 << self.root
+        early lengths.len() > 288 || table.len() < size => Option.none
+        let counts: [usize; 16] = [0; 16]
+        const maximum = measure(lengths, &var counts)?
+        const left = space(&counts, maximum)?
+        const single = sparse && maximum == 1
+        const empty = sparse && lengths.len() == 1 && maximum == 0
+        early left != 0 && !single && !empty => Option.none
+        early maximum == 0 => self.blank(table)
+        early left != 0 && !Plan.spread(&var table[..size], 0, 1, self.invalid) => Option.none
+        self.populate(lengths, &counts, table)
+    }
+}
+
+pub fn compile(role: Role, lengths: &[u8], table: &var [u32], sparse: bool) -> Option<bool> {
+    const plan = switch role {
+        Role.literal => Plan { root: 9, role, invalid: 0xc0000000 }
+        Role.distance => Plan { root: 8, role, invalid: 0x80000000 }
+        Role.header => Plan { root: 7, role, invalid: 0x80000000 }
+    }
+    plan.build(lengths, table, sparse)
+}
+
+fn offsets(counts: &[usize]) -> [usize; 16] {
+    let places: [usize; 16] = [16; 16]
+    for width in 2..16 {
+        places[width] = places[width - 1] + counts[width - 1]
+    }
+    places
 }
 
 pub fn build(lengths: &[u8], table: &var [u16], sparse: bool) -> Option<bool> {
     early lengths.len() > 288 || table.len() < size => Option.none
-    const width = measure(lengths, &var table[..16])?
-    const left = space(&table[..16], width)?
+    let counts: [usize; 16] = [0; 16]
+    const width = measure(lengths, &var counts)?
+    const left = space(&counts, width)?
     const single = sparse && width == 1
     const empty = sparse && lengths.len() == 1 && width == 0
     early left != 0 && !single && !empty => Option.none
     table[0] = width.as<u16>()
-    let starts = offsets(&table[..16])
+    for index in 1..16 {
+        table[index] = counts[index].as<u16>()
+    }
+    let places = offsets(&counts)
     for symbol in 0..lengths.len() {
         const length = lengths[symbol].into<usize>()
         early length == 0 => continue
-        table[starts[length]] = symbol.as<u16>()
-        starts[length] += 1
+        table[places[length]] = symbol.as<u16>()
+        places[length] += 1
     }
     Option.some(true)
 }
 
-fn symbol(table: &[u16], index: usize) -> Option<usize> {
+fn entry(table: &[u16], index: usize) -> Option<usize> {
     early index >= table.len() => Option.none
     Option.some(table[index].into<usize>())
 }
@@ -72,9 +221,42 @@ pub fn read(table: &[u16], reader: &var bit.Reader) -> Option<usize> {
     for width in 1..(maximum + 1) {
         value = (value << 1) | reader.read(1)?
         const count = table[width].into<usize>()
-        early value < first + count => symbol(table, index + value - first)
+        early value < first + count => entry(table, index + value - first)
         index += count
         first = (first + count) << 1
     }
     Option.none
+}
+
+pub fn resolve(table: &[u32], bits: u64, entry: u32, root: usize) -> Option<u32> {
+    const inner = ((entry >> 8) & 0xff).as<usize>()
+    early inner == 0 => Option.none
+    const offset = ((entry >> 16) & 0x3fff).as<usize>()
+    const one: u64 = 1
+    const mask = (one << inner.as<u64>()) - 1
+    const shifted = bits >> root.as<u64>()
+    Option.some(table[offset + (shifted & mask).as<usize>()])
+}
+
+fn consume(stream: &var bit.Stream, entry: u32) -> Option<u32> {
+    const width = (entry & 0xff).as<usize>()
+    early stream.count < width => Option.none
+    stream.buffer = stream.buffer >> width.as<u64>()
+    stream.count -= width
+    Option.some(entry)
+}
+
+pub fn lookup(table: &[u32], stream: &var bit.Stream, root: usize) -> Option<u32> {
+    stream.fill()
+    const limit: u32 = pick(root == 9, 0xc0000000, 0x80000000)
+    const one: u64 = 1
+    const mask = (one << root.as<u64>()) - 1
+    const entry = table[(stream.buffer & mask).as<usize>()]
+    early entry < limit => consume(stream, entry)
+    early stream.count < root => Option.none
+    const next = resolve(table, stream.buffer, entry, root)?
+    early next >= limit => Option.none
+    stream.buffer = stream.buffer >> root.as<u64>()
+    stream.count -= root
+    consume(stream, next)
 }

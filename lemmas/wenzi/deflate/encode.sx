@@ -1,0 +1,287 @@
+import wenzi.deflate.{bit, code}
+
+const order: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+const bases: [u16; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+const extras: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+const origins: [u16; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+const more: [u8; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+
+enum Kind: u8 {
+    literal = 0
+    pair = 1
+}
+
+bucket classify(flag: u8) -> Kind on flag {
+    0 => Kind.literal
+    _ => Kind.pair
+}
+
+enum Fit: u8 {
+    small = 0
+    fast = 1
+    slow = 2
+}
+
+bucket layout(total: usize, room: usize) -> Fit {
+    total < 64 => Fit.small
+    room >= 8 => Fit.fast
+    _ => Fit.slow
+}
+
+struct Header {
+    literal: usize
+    distance: usize
+    codes: usize
+    entries: usize
+    bits: usize
+}
+
+view Table {
+    literals: &[u32]
+    distances: &[u32]
+}
+
+view Runs {
+    symbols: &var [u8]
+    extras: &var [u8]
+    counts: &var [u32]
+    entries: usize
+    bits: usize
+}
+
+fn stream(tokens: &[u32], table: Table, packer: &var bit.Packer) -> bool {
+    let buffer = packer.buffer
+    let count = packer.count
+    let at = packer.at
+    const limit = packer.bytes.len()
+    for index in 0..tokens.len() {
+        const item = tokens[index]
+        let value: u64 = 0
+        let width: usize = 0
+        switch classify((item >> 31).as<u8>()) {
+            Kind.literal => {
+                const entry = table.literals[item.as<usize>()]
+                value = (entry >> 8).into<u64>()
+                width = (entry & 0xff).as<usize>()
+            }
+            Kind.pair => {
+                const length = ((item >> 16) & 0xff).as<usize>() + 3
+                const span = (item & 0x7fff).as<usize>() + 1
+                const symbol = code.token(length)
+                const entry = table.literals[symbol]
+                const slot = symbol - 257
+                const first = (entry >> 8).into<u64>() | ((length - bases[slot].into<usize>()).as<u64>() << (entry & 0xff).as<u64>())
+                const shift = (entry & 0xff).as<usize>() + extras[slot].into<usize>()
+                const target = code.slot(span)
+                const offset = table.distances[target]
+                const second = (offset >> 8).into<u64>() | ((span - origins[target].into<usize>()).as<u64>() << (offset & 0xff).as<u64>())
+                value = first | (second << shift.as<u64>())
+                width = shift + (offset & 0xff).as<usize>() + more[target].into<usize>()
+            }
+        }
+        const total = count + width
+        switch layout(total, limit - at) {
+            Fit.small => {
+                buffer = buffer | (value << count.as<u64>())
+                count = total
+            }
+            Fit.fast => {
+                const combined = buffer | (value << count.as<u64>())
+                const word = combined.little()
+                packer.bytes[at..(at + 8)].copy(&word)
+                at += 8
+                buffer = value >> (64 - count).as<u64>()
+                count = total - 64
+            }
+            Fit.slow => {
+                packer.buffer = buffer
+                packer.count = count
+                packer.at = at
+                early !packer.push(value, width) => false
+                buffer = packer.buffer
+                count = packer.count
+                at = packer.at
+            }
+        }
+    }
+    packer.buffer = buffer
+    packer.count = count
+    packer.at = at
+    const stop = table.literals[256]
+    packer.push((stop >> 8).into<u64>(), (stop & 0xff).as<usize>())
+}
+
+fn stored(raw: &[u8], last: bool, packer: &var bit.Packer) -> bool {
+    let at: usize = 0
+    loop {
+        const left = raw.len() - at
+        const take = pick(left > 65535, 65535, left)
+        const final = last && at + take == raw.len()
+        const tag: u64 = pick(final, 1, 0)
+        early !packer.push(tag, 3) || !packer.align() => false
+        early packer.bytes.len() - packer.at < take + 4 => false
+        const size = take.as<u16>()
+        const mask = size ^ 0xffff
+        const head: [u8; 4] = [(size & 0xff).as<u8>(), (size >> 8).as<u8>(), (mask & 0xff).as<u8>(), (mask >> 8).as<u8>()]
+        packer.bytes[packer.at..(packer.at + 4)].copy(&head)
+        packer.at += 4
+        packer.bytes[packer.at..(packer.at + take)].copy(&raw[at..(at + take)])
+        packer.at += take
+        at += take
+        early at >= raw.len() => break
+    }
+    true
+}
+
+fn fixed(tokens: &[u32], last: bool, packer: &var bit.Packer) -> bool {
+    const tag: u64 = pick(last, 3, 2)
+    early !packer.push(tag, 3) => false
+    let literals: [u32; 286] = [0; 286]
+    let distances: [u32; 30] = [0; 30]
+    for symbol in 0..286 {
+        const word = code.fixed(symbol)
+        literals[symbol] = (bit.reverse(word.base, word.extra).as<u32>() << 8) | word.extra.as<u32>()
+    }
+    for symbol in 0..30 {
+        distances[symbol] = (bit.reverse(symbol, 5).as<u32>() << 8) | 5
+    }
+    stream(tokens, Table { literals: &literals, distances: &distances }, packer)
+}
+
+fn bump(counts: &var [u32], index: usize) -> bool {
+    counts[index] += 1
+    true
+}
+
+fn tally(tokens: &[u32], literals: &var [u32], distances: &var [u32]) -> usize {
+    let extra: usize = 0
+    for index in 0..tokens.len() {
+        const item = tokens[index]
+        early item < 0x80000000 && bump(literals, item.as<usize>()) => continue
+        const length = ((item >> 16) & 0xff).as<usize>() + 3
+        const span = (item & 0x7fff).as<usize>() + 1
+        const symbol = code.token(length)
+        const target = code.slot(span)
+        literals[symbol] += 1
+        distances[target] += 1
+        extra += extras[symbol - 257].into<usize>() + more[target].into<usize>()
+    }
+    literals[256] = 1
+    extra
+}
+
+Runs : Self {
+    fn add(self: &var Self, symbol: u8, extra: u8, width: usize) {
+        self.symbols[self.entries] = symbol
+        self.extras[self.entries] = extra
+        self.counts[symbol.into<usize>()] += 1
+        self.bits += width
+        self.entries += 1
+    }
+    fn zeros(self: &var Self, total: usize) -> bool {
+        let run = total
+        loop {
+            early run < 11 => break
+            const take = pick(run > 138, 138, run)
+            self.add(18, (take - 11).as<u8>(), 7)
+            run -= take
+        }
+        loop {
+            early run < 3 => break
+            self.add(17, (run - 3).as<u8>(), 3)
+            run = 0
+        }
+        for step in 0..run {
+            self.add(0, 0, 0)
+        }
+        true
+    }
+    fn repeats(self: &var Self, value: u8, total: usize) {
+        self.add(value, 0, 0)
+        let run = total - 1
+        loop {
+            early run < 3 => break
+            const take = pick(run > 6, 6, run)
+            self.add(16, (take - 3).as<u8>(), 2)
+            run -= take
+        }
+        for step in 0..run {
+            self.add(value, 0, 0)
+        }
+    }
+    fn encode(self: &var Self, combined: &[u8]) {
+        let at: usize = 0
+        loop {
+            early at >= combined.len() => break
+            const value = combined[at]
+            let run: usize = 1
+            loop {
+                early at + run >= combined.len() || combined[at + run] != value => break
+                run += 1
+            }
+            at += run
+            early value == 0 && self.zeros(run) => continue
+            self.repeats(value, run)
+        }
+    }
+    fn preamble(self: &Self, header: Header, widths: &[u8], packer: &var bit.Packer) -> bool {
+        let packed: [u32; 19] = [0; 19]
+        code.canonical(widths, &var packed)
+        const meta = ((header.literal - 257).as<u64>()) | ((header.distance - 1).as<u64>() << 5) | ((header.codes - 4).as<u64>() << 10)
+        early !packer.push(meta, 14) => false
+        for index in 0..header.codes {
+            early !packer.push(widths[order[index]].into<u64>(), 3) => false
+        }
+        for index in 0..header.entries {
+            const symbol = self.symbols[index].into<usize>()
+            const entry = packed[symbol]
+            early !packer.push((entry >> 8).into<u64>(), (entry & 0xff).as<usize>()) => false
+            early symbol < 16 => continue
+            const width: usize = pick(symbol == 16, 2, pick(symbol == 17, 3, 7))
+            early !packer.push(self.extras[index].into<u64>(), width) => false
+        }
+        true
+    }
+}
+
+pub fn flush(raw: &[u8], tokens: &[u32], last: bool, packer: &var bit.Packer) -> bool {
+    let literals: [u32; 286] = [0; 286]
+    let distances: [u32; 30] = [0; 30]
+    const extra = tally(tokens, &var literals, &var distances)
+    let first: [u8; 286] = [0; 286]
+    let second: [u8; 30] = [0; 30]
+    const ready = code.widths(&literals, &var first, 15) && code.widths(&distances, &var second, 15)
+    early !ready => false
+    const literal = code.trim(&first, 257)
+    const distance = code.trim(&second, 1)
+    let combined: [u8; 316] = [0; 316]
+    combined[..literal].copy(&first[..literal])
+    combined[literal..(literal + distance)].copy(&second[..distance])
+    let symbols: [u8; 320] = [0; 320]
+    let extras: [u8; 320] = [0; 320]
+    let counts: [u32; 19] = [0; 19]
+    let runs = Runs { symbols: &var symbols, extras: &var extras, counts: &var counts, entries: 0, bits: 0 }
+    runs.encode(&combined[..(literal + distance)])
+    let widths: [u8; 19] = [0; 19]
+    const built = code.widths(runs.counts, &var widths, 7)
+    early !built => false
+    let codes: usize = 19
+    loop {
+        early codes <= 4 || widths[order[codes - 1]] != 0 => break
+        codes -= 1
+    }
+    const header = Header { literal, distance, codes, entries: runs.entries, bits: runs.bits }
+    const dynamic = 17 + codes * 3 + code.measure(runs.counts, &widths) + header.bits + code.measure(&literals, &first) + code.measure(&distances, &second) + extra
+    const static = code.baseline(&literals, &distances, extra)
+    const pad = (8 - ((packer.count + 3) & 7)) & 7
+    const plain = pick(raw.len() <= 65535, 35 + pad + raw.len() * 8, 70 + pad + raw.len() * 8)
+    early plain <= static && plain <= dynamic => stored(raw, last, packer)
+    early static <= dynamic => fixed(tokens, last, packer)
+    const tag: u64 = pick(last, 5, 4)
+    early !packer.push(tag, 3) || !runs.preamble(header, &widths, packer) => false
+    let primary: [u32; 286] = [0; 286]
+    let offsets: [u32; 30] = [0; 30]
+    code.canonical(&first, &var primary)
+    code.canonical(&second, &var offsets)
+    stream(tokens, Table { literals: &primary, distances: &offsets }, packer)
+}

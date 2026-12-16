@@ -1,0 +1,102 @@
+import wenzi.deflate.{check, deflate, inflate}
+
+const prefix: [u8; 10] = [0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff]
+
+view Source {
+    bytes: &[u8]
+}
+
+Source : Self {
+    fn zero(self: &Self, start: usize) -> Option<usize> {
+        let at = start
+        loop {
+            early at >= self.bytes.len() => Option.none
+            const byte = self.bytes[at]
+            at += 1
+            early byte == 0 => break
+        }
+        Option.some(at)
+    }
+    fn word(self: &Self, at: usize) -> Option<u32> {
+        switch self.bytes.window<4>(at) {
+            Option.some(bytes) => Option.some(bytes.little<u32>())
+            Option.none => Option.none
+        }
+    }
+    fn half(self: &Self, at: usize) -> Option<usize> {
+        switch self.bytes.window<2>(at) {
+            Option.some(bytes) => Option.some(bytes.little<u16>().into<usize>())
+            Option.none => Option.none
+        }
+    }
+    fn extra(self: &Self, start: usize, flags: u8) -> Option<usize> {
+        early (flags & 0x04) == 0 => Option.some(start)
+        const length = self.half(start)?
+        const next = start + 2
+        early length > self.bytes.len() - next => Option.none
+        Option.some(next + length)
+    }
+    fn text(self: &Self, start: usize, flags: u8, mask: u8) -> Option<usize> {
+        early (flags & mask) == 0 => Option.some(start)
+        self.zero(start)
+    }
+    fn verify(self: &Self, start: usize, at: usize, flags: u8) -> Option<usize> {
+        early (flags & 0x02) == 0 => Option.some(at)
+        const expected = self.half(at)?
+        const actual = (check.crc(&self.bytes[start..at]) & 0xffff).as<usize>()
+        early actual != expected => Option.none
+        Option.some(at + 2)
+    }
+    fn header(self: &Self, start: usize) -> Option<usize> {
+        early self.bytes.len() - start < 18 => Option.none
+        const lead = self.word(start)?
+        const flags = (lead >> 24).as<u8>()
+        early (lead & 0xffffff) != 0x088b1f || (flags & 0xe0) != 0 => Option.none
+        const first = self.extra(start + 10, flags)?
+        const second = self.text(first, flags, 0x08)?
+        const third = self.text(second, flags, 0x10)?
+        self.verify(start, third, flags)
+    }
+}
+
+pub fn compress(input: &[u8], out: &var [u8]) -> Option<usize> {
+    early out.len() < 18 => Option.none
+    const end = out.len() - 8
+    const count = deflate.compress(input, &var out[10..end])?
+    out[..10].copy(&prefix)
+    const checksum = check.crc(input).little()
+    const size = (input.len() & 0xffffffff).as<u32>().little()
+    const tail = 10 + count
+    out[tail..(tail + 4)].copy(&checksum)
+    out[(tail + 4)..(tail + 8)].copy(&size)
+    Option.some(tail + 8)
+}
+
+fn ceiling(limit: usize, capacity: usize) -> usize {
+    early limit < capacity => limit
+    capacity
+}
+
+pub fn decompress(input: &[u8], out: &var [u8], limit: usize) -> Option<usize> {
+    early input.len() < 18 => Option.none
+    const capacity = ceiling(limit, out.len())
+    const source = Source { bytes: input }
+    let at: usize = 0
+    let written: usize = 0
+    loop {
+        early at == input.len() => break
+        const payload = source.header(at)?
+        let target = inflate.Target { bytes: &var out[written..capacity], limit: capacity - written, window: 32768 }
+        const report = target.decode(&input[payload..])?
+        const trailer = payload + report.consumed
+        early input.len() - trailer < 8 => Option.none
+        const checksum = source.word(trailer)?
+        const expected = source.word(trailer + 4)?
+        const actual = check.crc(&out[written..(written + report.produced)])
+        const size = (report.produced & 0xffffffff).as<u32>()
+        early actual != checksum || size != expected => Option.none
+        written += report.produced
+        at = trailer + 8
+    }
+    Option.some(written)
+}

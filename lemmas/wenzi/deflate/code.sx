@@ -1,5 +1,10 @@
 import wenzi.deflate.bit
 
+pub const bases: [u16; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+pub const extras: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+pub const origins: [u16; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+pub const more: [u8; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+
 pub struct Word {
     pub base: usize
     pub extra: usize
@@ -42,4 +47,187 @@ pub fn literal(reader: &var bit.Reader) -> Option<usize> {
     const prefix = bit.reverse(reader.read(7)?, 7)
     early prefix < 24 => Option.some(prefix + 256)
     extend(prefix, reader)
+}
+
+pub fn token(count: usize) -> usize {
+    early count == 258 => 285
+    const delta = count - 3
+    early delta < 8 => 257 + delta
+    const top = 63 - delta.as<u64>().leading().as<usize>()
+    257 + ((top - 1) << 2) + ((delta >> (top - 2)) & 3)
+}
+
+pub fn slot(span: usize) -> usize {
+    const delta = span - 1
+    early delta < 4 => delta
+    const top = 63 - delta.as<u64>().leading().as<usize>()
+    (top << 1) + ((delta >> (top - 1)) & 1)
+}
+
+fn sort(items: &var [u64]) {
+    const gaps: [usize; 5] = [109, 41, 19, 5, 1]
+    for step in 0..5 {
+        const gap = gaps[step]
+        let index = gap
+        loop {
+            early index >= items.len() => break
+            const current = items[index]
+            let at = index
+            loop {
+                early at < gap || items[at - gap] <= current => break
+                items[at] = items[at - gap]
+                at -= gap
+            }
+            items[at] = current
+            index += 1
+        }
+    }
+}
+
+fn repair(counts: &var [usize], limit: usize) {
+    const target: usize = 1 << limit
+    let weight: usize = 0
+    for width in 1..(limit + 1) {
+        weight += counts[width] << (limit - width)
+    }
+    loop {
+        early weight <= target => break
+        let width = limit - 1
+        loop {
+            early counts[width] > 0 => break
+            width -= 1
+        }
+        counts[width] -= 1
+        counts[width + 1] += 1
+        weight -= 1 << (limit - 1 - width)
+    }
+    loop {
+        early weight >= target => break
+        const gap = target - weight
+        for width in 2..(limit + 1) {
+            const step: usize = 1 << (limit - width)
+            early counts[width] == 0 || step > gap => continue
+            counts[width] -= 1
+            counts[width - 1] += 1
+            weight += step
+            break
+        }
+    }
+}
+
+fn depths(leaves: &[u64], widths: &var [u8], limit: usize) {
+    const count = leaves.len()
+    let weights: [u64; 288] = [0; 288]
+    let parent: [u16; 576] = [0; 576]
+    let leaf: usize = 0
+    let head: usize = 0
+    let tail: usize = 0
+    for step in 0..(count - 1) {
+        const alpha = leaf < count && (head >= tail || (leaves[leaf] >> 9) <= weights[head])
+        const left = pick(alpha, leaves[pick(leaf < count, leaf, 0)] >> 9, weights[head])
+        const first = pick(alpha, leaf, count + head)
+        leaf += pick(alpha, 1, 0)
+        head += pick(alpha, 0, 1)
+        const beta = leaf < count && (head >= tail || (leaves[leaf] >> 9) <= weights[head])
+        const right = pick(beta, leaves[pick(leaf < count, leaf, 0)] >> 9, weights[head])
+        const second = pick(beta, leaf, count + head)
+        leaf += pick(beta, 1, 0)
+        head += pick(beta, 0, 1)
+        const node = count + tail
+        weights[tail] = left + right
+        parent[first] = node.as<u16>()
+        parent[second] = node.as<u16>()
+        tail += 1
+    }
+    let level: [u8; 576] = [0; 576]
+    let index = count * 2 - 2
+    loop {
+        early index == 0 => break
+        index -= 1
+        level[index] = level[parent[index].into<usize>()] + 1
+    }
+    let counts: [usize; 16] = [0; 16]
+    for item in 0..count {
+        const raw = level[item].into<usize>()
+        counts[pick(raw > limit, limit, raw)] += 1
+    }
+    repair(&var counts, limit)
+    let cursor: usize = 0
+    let width = limit
+    loop {
+        early width == 0 => break
+        for used in 0..counts[width] {
+            widths[(leaves[cursor] & 511).as<usize>()] = width.as<u8>()
+            cursor += 1
+        }
+        width -= 1
+    }
+}
+
+pub fn widths(counts: &[u32], out: &var [u8], limit: usize) -> bool {
+    out.fill(0)
+    let leaves: [u64; 288] = [0; 288]
+    let count: usize = 0
+    for symbol in 0..counts.len() {
+        early counts[symbol] == 0 => continue
+        leaves[count] = (counts[symbol].into<u64>() << 9) | symbol.as<u64>()
+        count += 1
+    }
+    early count == 0 => true
+    out[(leaves[0] & 511).as<usize>()] = 1
+    early count == 1 => true
+    sort(&var leaves[..count])
+    depths(&leaves[..count], out, limit)
+    true
+}
+
+pub fn canonical(widths: &[u8], packed: &var [u32]) {
+    let counts: [usize; 16] = [0; 16]
+    for symbol in 0..widths.len() {
+        counts[widths[symbol].into<usize>()] += 1
+    }
+    counts[0] = 0
+    let starts: [usize; 16] = [0; 16]
+    let current: usize = 0
+    for width in 1..16 {
+        current = (current + counts[width - 1]) << 1
+        starts[width] = current
+    }
+    for symbol in 0..widths.len() {
+        const width = widths[symbol].into<usize>()
+        packed[symbol] = 0
+        early width == 0 => continue
+        const value = starts[width]
+        starts[width] += 1
+        packed[symbol] = (bit.reverse(value, width).as<u32>() << 8) | width.as<u32>()
+    }
+}
+
+pub fn trim(widths: &[u8], floor: usize) -> usize {
+    let size = widths.len()
+    loop {
+        early size <= floor || widths[size - 1] != 0 => break
+        size -= 1
+    }
+    size
+}
+
+pub fn measure(counts: &[u32], widths: &[u8]) -> usize {
+    let total: usize = 0
+    for symbol in 0..counts.len() {
+        total += counts[symbol].into<usize>() * widths[symbol].into<usize>()
+    }
+    total
+}
+
+pub fn baseline(literals: &[u32], distances: &[u32], extra: usize) -> usize {
+    let total = 3 + extra
+    for symbol in 0..286 {
+        const width: usize = pick(symbol < 144, 8, pick(symbol < 256, 9, pick(symbol < 280, 7, 8)))
+        total += literals[symbol].into<usize>() * width
+    }
+    for symbol in 0..30 {
+        total += distances[symbol].into<usize>() * 5
+    }
+    total
 }

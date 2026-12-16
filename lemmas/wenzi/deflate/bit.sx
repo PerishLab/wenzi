@@ -10,17 +10,23 @@ pub view Writer {
     pub used: usize
 }
 
+pub view Stream {
+    pub bytes: &[u8]
+    pub at: usize
+    pub buffer: u64
+    pub count: usize
+}
+
+pub view Packer {
+    pub bytes: &var [u8]
+    pub at: usize
+    pub buffer: u64
+    pub count: usize
+}
+
 pub fn reverse(value: usize, width: usize) -> usize {
-    let rest = value
-    let result: usize = 0
-    let left = width
-    loop {
-        early left == 0 => break
-        result = (result << 1) | (rest & 1)
-        rest = rest >> 1
-        left -= 1
-    }
-    result
+    early width == 0 => 0
+    (value.as<u64>().reverse() >> (64 - width).as<u64>()).as<usize>()
 }
 
 Reader : Self {
@@ -64,5 +70,104 @@ Writer : Self {
     pub fn size(self: &Self) -> usize {
         early self.used == 0 => self.at
         self.at + 1
+    }
+}
+
+Stream : Self {
+    fn slow(self: &var Self) {
+        loop {
+            early self.count > 56 || self.at >= self.bytes.len() => break
+            self.buffer = self.buffer | (self.bytes[self.at].into<u64>() << self.count.as<u64>())
+            self.at += 1
+            self.count += 8
+        }
+    }
+    fn load(self: &var Self, word: &[u8; 8]) {
+        self.buffer = self.buffer | (word.little<u64>() << self.count.as<u64>())
+        self.at += (63 - self.count) >> 3
+        self.count = self.count | 56
+    }
+    pub fn fill(self: &var Self) {
+        switch self.bytes.window<8>(self.at) {
+            Option.some(word) => self.load(word)
+            Option.none => self.slow()
+        }
+    }
+    fn ensure(self: &var Self, width: usize) -> bool {
+        early self.count >= width => true
+        self.fill()
+        self.count >= width
+    }
+    pub fn take(self: &var Self, width: usize) -> Option<usize> {
+        early width == 0 => Option.some(0)
+        early !self.ensure(width) => Option.none
+        const one: u64 = 1
+        const shift = width.as<u64>()
+        const mask = (one << shift) - 1
+        const value = (self.buffer & mask).as<usize>()
+        self.buffer = self.buffer >> shift
+        self.count -= width
+        Option.some(value)
+    }
+    pub fn align(self: &var Self) {
+        self.at -= self.count >> 3
+        self.buffer = 0
+        self.count = 0
+    }
+}
+
+Packer : Self {
+    fn drain(self: &var Self) -> bool {
+        loop {
+            early self.count < 8 => break
+            early self.at >= self.bytes.len() => false
+            self.bytes[self.at] = (self.buffer & 0xff).as<u8>()
+            self.at += 1
+            self.buffer = self.buffer >> 8
+            self.count -= 8
+        }
+        true
+    }
+    fn store(self: &var Self, value: u64, width: usize) -> bool {
+        self.buffer = self.buffer | (value << self.count.as<u64>())
+        self.count += width
+        true
+    }
+    fn flush(self: &var Self, combined: u64, rest: u64, left: usize) -> bool {
+        const word = combined.little()
+        self.bytes[self.at..(self.at + 8)].copy(&word)
+        self.at += 8
+        self.buffer = rest
+        self.count = left
+        true
+    }
+    pub fn push(self: &var Self, value: u64, width: usize) -> bool {
+        const total = self.count + width
+        early total < 64 => self.store(value, width)
+        const combined = self.buffer | (value << self.count.as<u64>())
+        const rest = value >> (64 - self.count).as<u64>()
+        const left = total - 64
+        early self.bytes.len() - self.at >= 8 => self.flush(combined, rest, left)
+        self.buffer = combined
+        self.count = 64
+        early !self.drain() => false
+        self.buffer = rest
+        self.count = left
+        true
+    }
+    pub fn align(self: &var Self) -> bool {
+        early !self.drain() => false
+        early self.count == 0 => true
+        const room = self.at < self.bytes.len()
+        early !room => false
+        self.bytes[self.at] = (self.buffer & 0xff).as<u8>()
+        self.at += 1
+        self.buffer = 0
+        self.count = 0
+        true
+    }
+    pub fn finish(self: &var Self) -> Option<usize> {
+        early !self.align() => Option.none
+        Option.some(self.at)
     }
 }
