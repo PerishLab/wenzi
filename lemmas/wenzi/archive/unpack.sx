@@ -73,10 +73,15 @@ pub fn blank() -> Record {
 
 fn zeros(bytes: &[u8]) -> bool {
     early bytes.len() < 1024 || bytes.len() % header.block != 0 => false
-    for index in 0..bytes.len() {
-        early bytes[index] != 0 => false
+    const zero = u8x32.splat(0)
+    let mask = zero
+    let at: usize = 0
+    loop {
+        early at >= bytes.len() => break
+        mask = mask | u8x32.load(bytes, at)
+        at += 32
     }
-    true
+    mask.equal(zero).all()
 }
 
 fn bare(source: &[u8], kind: Kind) -> Item {

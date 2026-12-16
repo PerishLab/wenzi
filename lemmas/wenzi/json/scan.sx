@@ -37,6 +37,7 @@ pub struct Scanner {
 }
 
 fn space(byte: u8) -> bool {
+    early byte > 32 => false
     early byte == 32 => true
     byte == 9 || byte == 10 || byte == 13
 }
@@ -64,6 +65,26 @@ bucket classify(byte: u8) -> Kind on byte {
     _ => Kind.number
 }
 
+fn wide(bytes: &[u8], start: usize) -> usize {
+    const total = bytes.len()
+    const zero = u8x32.splat(0)
+    const blank = u8x32.splat(32) ^ zero
+    const line = u8x32.splat(10) ^ zero
+    const tab = u8x32.splat(9) ^ zero
+    const back = u8x32.splat(13) ^ zero
+    let at = start
+    loop {
+        early total - at < 32 => break
+        const chunk = u8x32.load(bytes, at)
+        const first = chunk.equal(blank) | chunk.equal(line)
+        const second = chunk.equal(tab) | chunk.equal(back)
+        const stop = (first | second).invert().mask()
+        early stop != 0 => at + stop.trailing().as<usize>()
+        at += 32
+    }
+    at
+}
+
 Scanner : Self {
     pub fn next(self: &var Self, bytes: &[u8]) -> Option<Token> {
         early self.at > bytes.len() => Option.none
@@ -76,10 +97,21 @@ Scanner : Self {
 
 Source : Self {
     fn skip(self: Self, start: usize) -> usize {
+        const total = self.bytes.len()
+        early start >= total || self.bytes[start] > 32 => start
+        let at = start
+        for step in 0..8 {
+            early at >= total || !space(self.bytes[at]) => at
+            at += 1
+        }
+        early total - at >= 32 => self.tail(wide(self.bytes, at))
+        self.tail(at)
+    }
+    fn tail(self: Self, start: usize) -> usize {
+        const total = self.bytes.len()
         let at = start
         loop {
-            early at >= self.bytes.len() => break
-            early !space(self.bytes[at]) => break
+            early at >= total || !space(self.bytes[at]) => break
             at += 1
         }
         at

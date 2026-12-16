@@ -34,10 +34,16 @@ fn head(value: u32, count: usize) -> u8 {
     prefix(count) | (value >> shift).as<u8>()
 }
 
-fn emit(slot: &var order.Slot, value: u32) -> bool {
+fn byte(value: u8, slot: &var order.Slot) -> bool {
+    slot.bytes[slot.at] = value
+    slot.at += 1
+    true
+}
+
+fn emit(value: u32, slot: &var order.Slot) -> bool {
     const count = width(value)
     early slot.at > slot.bytes.len() || count > slot.bytes.len() - slot.at => false
-    early count == 1 => order.store(slot, 1, value.into<u64>())
+    early count == 1 => byte(value.as<u8>(), slot)
     slot.bytes[slot.at] = head(value, count)
     for index in 1..count {
         const shift = ((count - index - 1) * 6).as<u32>()
@@ -47,23 +53,10 @@ fn emit(slot: &var order.Slot, value: u32) -> bool {
     true
 }
 
-fn write(bytes: &[u8], slot: &var order.Slot) -> Option<usize> {
-    const source = Source { bytes }
-    let at: usize = 0
-    loop {
-        early at == bytes.len() => break
-        early bytes[at] == 34 => Option.none
-        const item = source.step(at)?
-        early !emit(slot, item.value) => Option.none
-        at = item.end
-    }
-    Option.some(slot.at)
-}
-
 pub fn decode(bytes: &[u8], slot: &var order.Slot) -> bool {
     const start = slot.at
     early start > slot.bytes.len() => false
-    switch write(bytes, slot) {
+    switch Source { bytes }.write(slot) {
         Option.some(end) => end >= start
         Option.none => {
             slot.at = start
@@ -73,21 +66,104 @@ pub fn decode(bytes: &[u8], slot: &var order.Slot) -> bool {
 }
 
 Source : Self {
+    fn fast(self: Self, start: usize) -> usize {
+        const total = self.bytes.len()
+        let at = start
+        const zero = u8x32.splat(0)
+        const low = u8x32.splat(32) ^ zero
+        const span = u8x32.splat(96) ^ zero
+        const quote = u8x32.splat(34) ^ zero
+        const slash = u8x32.splat(92) ^ zero
+        loop {
+            early total - at < 32 => break
+            const chunk = u8x32.load(self.bytes, at)
+            const bad = (chunk - low).above(span)
+            const stop = (bad | chunk.equal(quote) | chunk.equal(slash)).mask()
+            early stop != 0 => at + stop.trailing().as<usize>()
+            at += 32
+        }
+        self.tail(at)
+    }
+    fn tail(self: Self, start: usize) -> usize {
+        const total = self.bytes.len()
+        let at = start
+        loop {
+            early at >= total => break
+            const current = self.bytes[at]
+            early current < 32 || current >= 128 => break
+            early current == 34 || current == 92 => break
+            at += 1
+        }
+        at
+    }
+    fn scan(self: Self, start: usize) -> usize {
+        const total = self.bytes.len()
+        let at = start
+        for step in 0..4 {
+            early at >= total => at
+            const current = self.bytes[at]
+            early current < 32 || current >= 128 => at
+            early current == 34 || current == 92 => at
+            at += 1
+        }
+        early total - at >= 32 => self.fast(at)
+        self.tail(at)
+    }
+    fn bulk(self: Self, start: usize, count: usize, slot: &var order.Slot) -> bool {
+        let at: usize = 0
+        loop {
+            early count - at < 32 => break
+            u8x32.load(self.bytes, start + at).store(slot.bytes, slot.at + at)
+            at += 32
+        }
+        for index in at..count {
+            slot.bytes[slot.at + index] = self.bytes[start + index]
+        }
+        slot.at += count
+        true
+    }
+    fn copy(self: Self, start: usize, end: usize, slot: &var order.Slot) -> bool {
+        const count = end - start
+        early slot.at > slot.bytes.len() || count > slot.bytes.len() - slot.at => false
+        early count >= 32 => self.bulk(start, count, slot)
+        for index in 0..count {
+            slot.bytes[slot.at + index] = self.bytes[start + index]
+        }
+        slot.at += count
+        true
+    }
+    fn write(self: Self, slot: &var order.Slot) -> Option<usize> {
+        const total = self.bytes.len()
+        let at: usize = 0
+        loop {
+            const end = self.scan(at)
+            early end > at && !self.copy(at, end, slot) => Option.none
+            at = end
+            early at >= total => break
+            early self.bytes[at] == 34 => Option.none
+            const item = self.step(at)?
+            early !emit(item.value, slot) => Option.none
+            at = item.end
+        }
+        Option.some(slot.at)
+    }
     fn step(self: Self, at: usize) -> Option<scalar.Step> {
-        const byte = self.bytes[at]
-        early byte < 0x20 => Option.none
+        const current = self.bytes[at]
+        early current < 0x20 => Option.none
         const source = scalar.Source { bytes: self.bytes }
-        early byte == 92 => source.escape(at + 1)
+        early current == 92 => source.escape(at + 1)
         source.raw(at)
     }
     pub fn measure(self: Self, start: usize) -> Option<Span> {
+        const total = self.bytes.len()
         let at = start
         let escaped = false
         loop {
-            early at >= self.bytes.len() => Option.none
-            const byte = self.bytes[at]
-            early byte == 34 => break
-            escaped = escaped || byte == 92
+            at = self.scan(at)
+            early at >= total => Option.none
+            const current = self.bytes[at]
+            early current == 34 => break
+            escaped = escaped || current == 92
             const item = self.step(at)?
             at = item.end
         }

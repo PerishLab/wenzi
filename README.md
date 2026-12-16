@@ -6,11 +6,11 @@
 | --- | --- |
 | `wenzi.order` | Read and write 1-, 2-, 4-, and 8-byte integers in little-endian or network order. |
 | `wenzi.compact` | Encode and decode unsigned and signed LEB128, ZigZag, and QUIC variable-length integers. |
-| `wenzi.hex` | Encode lowercase hexadecimal and decode either case. |
-| `wenzi.base` | Encode and decode standard Base64 and padded or unpadded Base64URL. |
-| `wenzi.json` | Scan JSON, parse into caller-provided storage, query values, and render with keys sorted by UTF-8 bytes. |
-| `wenzi.toml` | Parse, query, and render the configuration subset used by Simplex and Plumb manifests. |
-| `wenzi.archive` | Pack and unpack deterministic POSIX ustar archives of regular files. |
+| `wenzi.hex` | SIMD-accelerated lowercase hexadecimal encoding and case-insensitive decoding. |
+| `wenzi.base` | SIMD-accelerated standard Base64 and padded or unpadded Base64URL encoding and decoding. |
+| `wenzi.json` | SIMD-accelerated JSON scanning, caller-buffered Arena parsing with O(K log K) canonical key sorting, querying, and bulk-span rendering. |
+| `wenzi.toml` | SIMD-accelerated parsing, O(K log K) table and key sorting, querying, and canonical rendering for Simplex and Plumb manifests. |
+| `wenzi.archive` | Deterministic POSIX ustar packing with O(N log N) index-array ordering for up to 1,024 entries (constant-space streaming fallback beyond 1,024) and vectorized checksum and trailer validation. |
 | `wenzi.deflate` | Compress and decompress raw DEFLATE, zlib, and gzip streams. Compute Adler-32 and IEEE CRC-32. |
 
 ## DEFLATE, zlib, and gzip

@@ -3,13 +3,6 @@ import wenzi.order
 
 const limit: usize = 64
 
-struct Depth {
-    value: usize
-    tail: usize
-}
-
-Depth : Copy {}
-
 struct Span {
     start: usize
     end: usize
@@ -54,15 +47,29 @@ pub fn blank() -> Node {
     Node { kind: scan.Kind.end, span: Span { start: 0, end: 0, escaped: false }, child: 0, next: 0, key: 0 }
 }
 
-pub fn compare(left: &[u8], right: &[u8]) -> i64 {
-    for index in 0..left.len() {
-        early index == right.len() => 1
-        const a = left[index]
-        const b = right[index]
-        early a != b => a.into<i64>() - b.into<i64>()
+fn wide(left: &[u8], right: &[u8], common: usize) -> i64 {
+    let at: usize = 0
+    loop {
+        early common - at < 16 => break
+        const diff = u8x16.load(left, at).unequal(u8x16.load(right, at)).mask()
+        early diff != 0 => break
+        at += 16
     }
-    early left.len() == right.len() => 0
-    0 - 1
+    for index in at..common {
+        early left[index] != right[index] => left[index].into<i64>() - right[index].into<i64>()
+    }
+    left.len().as<i64>() - right.len().as<i64>()
+}
+
+pub fn compare(left: &[u8], right: &[u8]) -> i64 {
+    const common = pick(left.len() < right.len(), left.len(), right.len())
+    early common == 0 => left.len().as<i64>() - right.len().as<i64>()
+    early left[0] != right[0] => left[0].into<i64>() - right[0].into<i64>()
+    early common >= 16 => wide(left, right, common)
+    for index in 1..common {
+        early left[index] != right[index] => left[index].into<i64>() - right[index].into<i64>()
+    }
+    left.len().as<i64>() - right.len().as<i64>()
 }
 
 fn fill(source: &[u8], nodes: &var [Node], scratch: &var [u8]) -> Size {
@@ -105,28 +112,10 @@ Document : Self {
         let child = node.child
         early offset >= self.nodes.len() => Option.none
         for step in 0..offset {
-            const item = self.node(child)?
-            child = item.next
+            child = self.node(child)?.next
         }
         early child == 0 => Option.none
         Option.some(child)
-    }
-    fn place(self: &Self, parent: usize, key: usize) -> Option<usize> {
-        const name = self.text(key)
-        const node = self.node(parent)?
-        let child = node.child
-        let previous: usize = 0
-        loop {
-            early child == 0 => break
-            const item = self.node(child)?
-            const other = self.text(item.key)
-            const order = compare(other, name)
-            early order == 0 => Option.none
-            early order > 0 => break
-            previous = child
-            child = item.next
-        }
-        Option.some(previous)
     }
     pub fn find(self: &Self, index: usize, key: &[u8]) -> Option<usize> {
         const node = self.node(index)?
@@ -134,8 +123,7 @@ Document : Self {
         let child = node.child
         for step in 0..self.nodes.len() {
             const item = self.node(child)?
-            const name = self.text(item.key)
-            const order = compare(key, name)
+            const order = compare(key, self.text(item.key))
             early order == 0 => Option.some(child)
             early order < 0 => Option.none
             child = item.next
@@ -146,10 +134,8 @@ Document : Self {
 
 Arena : Self {
     fn finish(self: &var Self) -> Option<Size> {
-        const token = self.read()?
-        const root = self.value(token, 0)?
-        const end = self.read()?
-        early end.kind != scan.Kind.end || root != 1 => Option.none
+        const root = self.value(self.read()?, 0)?
+        early self.read()?.kind != scan.Kind.end || root != 1 => Option.none
         Option.some(Size { nodes: self.count, bytes: self.used })
     }
     fn read(self: &var Self) -> Option<scan.Token> {
@@ -164,84 +150,160 @@ Arena : Self {
         self.count += 1
         Option.some(self.count)
     }
+    fn name(self: &Self, index: usize) -> &[u8] {
+        const node = self.nodes[self.nodes[index - 1].key - 1]
+        early node.span.escaped => &self.scratch[node.span.start..node.span.end]
+        &self.source[node.span.start..node.span.end]
+    }
+    fn join(self: &var Self, tail: usize, chosen: usize) -> usize {
+        early tail == 0 => chosen
+        self.link(tail, chosen)
+        chosen
+    }
+    fn merge(self: &var Self, left: usize, right: usize) -> Option<usize> {
+        let first = left
+        let second = right
+        let head: usize = 0
+        let tail: usize = 0
+        loop {
+            early first == 0 || second == 0 => break
+            const order = compare(self.name(first), self.name(second))
+            early order == 0 => Option.none
+            const chosen = pick(order < 0, first, second)
+            first = pick(order < 0, self.nodes[first - 1].next, first)
+            second = pick(order < 0, second, self.nodes[second - 1].next)
+            head = pick(head == 0, chosen, head)
+            tail = self.join(tail, chosen)
+        }
+        const rest = pick(first != 0, first, second)
+        early head == 0 => Option.some(rest)
+        self.link(tail, rest)
+        Option.some(head)
+    }
+    fn sort(self: &var Self, start: usize) -> Option<usize> {
+        let current = start
+        early current == 0 || self.nodes[current - 1].next == 0 => Option.some(current)
+        let bins: [usize; 64] = [0; 64]
+        let top: usize = 0
+        loop {
+            early current == 0 => break
+            const next = self.nodes[current - 1].next
+            self.link(current, 0)
+            let carry = current
+            let level: usize = 0
+            loop {
+                early bins[level] == 0 => break
+                carry = self.merge(bins[level], carry)?
+                bins[level] = 0
+                early level == 63 => break
+                level += 1
+            }
+            bins[level] = carry
+            top = pick(level > top, level, top)
+            current = next
+        }
+        let head: usize = 0
+        for level in 0..top + 1 {
+            early bins[level] == 0 => continue
+            head = self.combine(bins[level], head)?
+        }
+        Option.some(head)
+    }
+    fn combine(self: &var Self, left: usize, right: usize) -> Option<usize> {
+        early right == 0 => Option.some(left)
+        self.merge(left, right)
+    }
     fn string(self: &var Self, token: scan.Token) -> Option<usize> {
-        const start = token.start + 1
-        const end = token.end - 1
-        const span = Span { start, end, escaped: false }
+        const span = Span { start: token.start + 1, end: token.end - 1, escaped: false }
         const node = Node { kind: scan.Kind.string, span, ..blank() }
         early !token.escaped => self.push(node)
         const base = self.used
         const source = self.source
         let slot = order.Slot { bytes: &var self.scratch, at: base }
-        early !text.decode(&source[start..end], &var slot) => Option.none
+        early !text.decode(&source[span.start..span.end], &var slot) => Option.none
         const used = slot.at
         self.used = used
         self.push(Node { span: Span { start: base, end: used, escaped: true }, ..node })
     }
     fn value(self: &var Self, token: scan.Token, depth: usize) -> Option<usize> {
-        const span = Span { start: token.start, end: token.end, escaped: false }
-        const node = Node { kind: token.kind, span, ..blank() }
+        const node = Node { kind: token.kind, span: Span { start: token.start, end: token.end, escaped: false }, ..blank() }
         switch token.kind {
             scan.Kind.string => self.string(token)
             scan.Kind.number | scan.Kind.null | scan.Kind.yes | scan.Kind.no => self.push(node)
-            scan.Kind.array => self.list(node, depth, scan.Kind.bracket)
-            scan.Kind.object => self.list(node, depth, scan.Kind.brace)
+            scan.Kind.array => self.list(node, depth, 93)
+            scan.Kind.object => self.list(node, depth, 125)
             scan.Kind.end | scan.Kind.brace | scan.Kind.bracket | scan.Kind.colon | scan.Kind.comma => Option.none
         }
     }
-    fn list(self: &var Self, node: Node, depth: usize, close: scan.Kind) -> Option<usize> {
+    fn peek(self: &var Self) -> u8 {
+        const total = self.source.len()
+        loop {
+            early self.at >= total => break
+            const byte = self.source[self.at]
+            early byte > 32 => byte
+            const gap = byte == 32 || byte == 10
+            const tab = byte == 9 || byte == 13
+            early !gap && !tab => byte
+            self.at += 1
+        }
+        0
+    }
+    fn list(self: &var Self, node: Node, depth: usize, close: u8) -> Option<usize> {
         early depth >= limit => Option.none
         const index = self.push(node)?
-        let token = self.read()?
-        early token.kind == close => Option.some(index)
-        let tail: usize = 0
-        loop {
-            tail = self.entry(index, token, Depth { value: depth + 1, tail })?
-            const mark = self.read()?
-            early mark.kind == close => break
-            early mark.kind != scan.Kind.comma => Option.none
-            token = self.read()?
-        }
+        early self.peek() == close => self.done(index)
+        early close == 125 => self.fields(index, depth + 1)
+        self.items(index, depth + 1)
+    }
+    fn done(self: &var Self, index: usize) -> Option<usize> {
+        self.at += 1
         Option.some(index)
     }
-    fn entry(self: &var Self, parent: usize, token: scan.Token, frame: Depth) -> Option<usize> {
-        const tail = frame.tail
-        const depth = frame.value
-        early self.nodes[parent - 1].kind == scan.Kind.object => self.member(parent, token, depth)
-        const index = self.value(token, depth)?
-        early tail == 0 => self.first(parent, index)
+    fn items(self: &var Self, parent: usize, depth: usize) -> Option<usize> {
+        let tail: usize = 0
+        loop {
+            const child = self.value(self.read()?, depth)?
+            tail = self.attach(parent, tail, child)?
+            const next = self.peek()
+            early next == 93 => break
+            early next != 44 => Option.none
+            self.at += 1
+        }
+        self.done(parent)
+    }
+    fn fields(self: &var Self, parent: usize, depth: usize) -> Option<usize> {
+        let head: usize = 0
+        loop {
+            head = self.member(head, self.read()?, depth)?
+            const next = self.peek()
+            early next == 125 => break
+            early next != 44 => Option.none
+            self.at += 1
+        }
+        self.at += 1
+        const sorted = self.sort(head)?
+        self.nodes[parent - 1] = Node { child: sorted, ..self.nodes[parent - 1] }
+        Option.some(parent)
+    }
+    fn attach(self: &var Self, parent: usize, tail: usize, index: usize) -> Option<usize> {
+        early tail != 0 => self.chain(tail, index)
+        self.nodes[parent - 1] = Node { child: index, ..self.nodes[parent - 1] }
+        Option.some(index)
+    }
+    fn chain(self: &var Self, tail: usize, index: usize) -> Option<usize> {
         self.link(tail, index)
         Option.some(index)
     }
     fn link(self: &var Self, index: usize, next: usize) {
-        const node = self.nodes[index - 1]
-        self.nodes[index - 1] = Node { next, ..node }
+        self.nodes[index - 1] = Node { next, ..self.nodes[index - 1] }
     }
-    fn first(self: &var Self, parent: usize, index: usize) -> Option<usize> {
-        const node = self.nodes[parent - 1]
-        self.nodes[parent - 1] = Node { child: index, ..node }
-        Option.some(index)
-    }
-    fn member(self: &var Self, parent: usize, token: scan.Token, depth: usize) -> Option<usize> {
+    fn member(self: &var Self, head: usize, token: scan.Token, depth: usize) -> Option<usize> {
         early token.kind != scan.Kind.string => Option.none
         const key = self.string(token)?
-        const document = Document { source: self.source, nodes: &self.nodes[..self.count], scratch: &self.scratch[..self.used] }
-        const previous = document.place(parent, key)?
-        const mark = self.read()?
-        early mark.kind != scan.Kind.colon => Option.none
-        const value = self.read()?
-        const index = self.value(value, depth)?
-        const node = self.nodes[index - 1]
-        self.nodes[index - 1] = Node { key, ..node }
-        early previous == 0 => self.prepend(parent, index)
-        const next = self.nodes[previous - 1].next
-        self.link(index, next)
-        self.link(previous, index)
+        early self.peek() != 58 => Option.none
+        self.at += 1
+        const index = self.value(self.read()?, depth)?
+        self.nodes[index - 1] = Node { key, next: head, ..self.nodes[index - 1] }
         Option.some(index)
-    }
-    fn prepend(self: &var Self, parent: usize, index: usize) -> Option<usize> {
-        const child = self.nodes[parent - 1].child
-        self.link(index, child)
-        self.first(parent, index)
     }
 }

@@ -49,8 +49,11 @@ Source : Self {
     }
     fn digits(self: Self, start: usize) -> usize {
         let at = start
+        const total = self.bytes.len()
         loop {
-            early !digit(self.peek(at)) => break
+            early at >= total => break
+            const byte = self.bytes[at]
+            early byte < 48 || byte > 57 => break
             at += 1
         }
         at
@@ -92,6 +95,21 @@ Source : Self {
         const parts = self.parts(start)?
         Option.some(parts.end)
     }
+    fn plain(self: Self, start: usize) -> Option<u64> {
+        const total = self.bytes.len()
+        early start >= total => Option.none
+        const first = self.bytes[start]
+        early !digit(first) => Option.none
+        early first == 48 && start + 1 == total => Option.some(0)
+        early first == 48 => Option.none
+        let value: u64 = (first - 48).into<u64>()
+        for index in start + 1..total {
+            const byte = self.bytes[index]
+            early !digit(byte) => Option.none
+            value = value * 10 + (byte - 48).into<u64>()
+        }
+        Option.some(value)
+    }
     pub fn whole(self: Self) -> Option<u64> {
         const value = self.integer()?
         early self.peek(0) == 45 && value != 0 => Option.none
@@ -104,6 +122,14 @@ Source : Self {
         Option.some(value.as<i64>())
     }
     fn integer(self: Self) -> Option<u64> {
+        const first = self.sign(0)
+        early self.bytes.len() <= first || self.bytes.len() - first > 18 => self.full()
+        switch self.plain(first) {
+            Option.some(value) => Option.some(value)
+            Option.none => self.full()
+        }
+    }
+    fn full(self: Self) -> Option<u64> {
         const parts = self.parts(0)?
         early parts.end != self.bytes.len() => Option.none
         early self.zero(parts) => Option.some(0)

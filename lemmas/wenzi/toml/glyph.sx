@@ -1,0 +1,102 @@
+import wenzi.order
+
+enum Escape: u32 {
+    invalid = 0
+    quote = 34
+    reverse = 92
+    backspace = 8
+    feed = 12
+    newline = 10
+    line = 13
+    tab = 9
+}
+
+bucket lookup(byte: u8) -> Escape on byte {
+    34 => Escape.quote
+    92 => Escape.reverse
+    98 => Escape.backspace
+    102 => Escape.feed
+    110 => Escape.newline
+    114 => Escape.line
+    116 => Escape.tab
+    _ => Escape.invalid
+}
+
+enum Short: u8 {
+    plain = 0
+    quote = 34
+    reverse = 92
+    backspace = 98
+    feed = 102
+    newline = 110
+    line = 114
+    tab = 116
+}
+
+bucket encoded(byte: u8) -> Short on byte {
+    34 => Short.quote
+    92 => Short.reverse
+    8 => Short.backspace
+    12 => Short.feed
+    10 => Short.newline
+    13 => Short.line
+    9 => Short.tab
+    _ => Short.plain
+}
+
+pub fn escaped(byte: u8) -> u32 {
+    lookup(byte).raw()
+}
+
+pub fn byte(value: u8, slot: &var order.Slot) -> bool {
+    early slot.at >= slot.bytes.len() => false
+    slot.bytes[slot.at] = value
+    slot.at += 1
+    true
+}
+
+fn width(value: u32) -> usize {
+    early value < 0x80 => 1
+    early value < 0x800 => 2
+    early value < 0x10000 => 3
+    4
+}
+
+fn lead(value: u32, count: usize) -> u8 {
+    const shift = ((count - 1) * 6).as<u32>()
+    const top = (value >> shift).as<u8>()
+    early count == 2 => 0xc0 | top
+    early count == 3 => 0xe0 | top
+    0xf0 | top
+}
+
+pub fn emit(value: u32, slot: &var order.Slot) -> bool {
+    const count = width(value)
+    early slot.at > slot.bytes.len() || count > slot.bytes.len() - slot.at => false
+    early count == 1 => byte(value.as<u8>(), slot)
+    slot.bytes[slot.at] = lead(value, count)
+    for index in 1..count {
+        const shift = ((count - index - 1) * 6).as<u32>()
+        slot.bytes[slot.at + index] = 0x80 | ((value >> shift) & 0x3f).as<u8>()
+    }
+    slot.at += count
+    true
+}
+
+fn digit(value: u8) -> u8 {
+    const low = value & 15
+    pick(low < 10, low + 48, low + 87)
+}
+
+pub fn write(value: u8, slot: &var order.Slot) -> bool {
+    const short = encoded(value).raw()
+    early short != 0 => byte(92, slot) && byte(short, slot)
+    early value >= 32 && value != 127 => byte(value, slot)
+    early slot.at > slot.bytes.len() || 6 > slot.bytes.len() - slot.at => false
+    const control: [u8; 6] = [92, 117, 48, 48, digit(value >> 4), digit(value)]
+    for index in 0..6 {
+        slot.bytes[slot.at + index] = control[index]
+    }
+    slot.at += 6
+    true
+}

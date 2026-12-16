@@ -1,5 +1,5 @@
 import wenzi.order
-import wenzi.toml.{number, text, tree}
+import wenzi.toml.{glyph, number, text, tree}
 
 view Page {
     document: &tree.Document
@@ -35,7 +35,7 @@ Page : Self {
         loop {
             early current == 0 => break
             const node = self.document.node(current)?
-            early wrote && !order.store(slot, 1, 10) => Option.none
+            early wrote && !glyph.byte(10, slot) => Option.none
             self.table(node, slot)?
             wrote = true
             current = node.next
@@ -43,9 +43,9 @@ Page : Self {
         Option.some(slot.at)
     }
     fn table(self: &Self, node: tree.Node, slot: &var order.Slot) -> Option<usize> {
-        early !order.store(slot, 1, 91) => Option.none
+        early !glyph.byte(91, slot) => Option.none
         early !text.Source { bytes: self.document.text(node.key) }.put(slot) => Option.none
-        early !order.store(slot, 1, 93) || !order.store(slot, 1, 10) => Option.none
+        early !glyph.byte(93, slot) || !glyph.byte(10, slot) => Option.none
         self.entries(node.child, slot)
     }
     fn entries(self: &Self, start: usize, slot: &var order.Slot) -> Option<usize> {
@@ -56,7 +56,7 @@ Page : Self {
             early !text.Source { bytes: self.document.text(node.key) }.label(slot) => Option.none
             early !write(" = ", 3, slot) => Option.none
             early !self.value(current, node, slot) => Option.none
-            early !order.store(slot, 1, 10) => Option.none
+            early !glyph.byte(10, slot) => Option.none
             current = node.next
         }
         Option.some(slot.at)
@@ -72,7 +72,7 @@ Page : Self {
         }
     }
     fn list(self: &Self, start: usize, slot: &var order.Slot) -> bool {
-        early !order.store(slot, 1, 91) => false
+        early !glyph.byte(91, slot) => false
         let current = start
         loop {
             early current == 0 => break
@@ -84,6 +84,6 @@ Page : Self {
             early next != 0 && !write(", ", 2, slot) => false
             current = next
         }
-        order.store(slot, 1, 93)
+        glyph.byte(93, slot)
     }
 }

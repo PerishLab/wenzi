@@ -28,21 +28,31 @@ pub fn padded(size: usize) -> Option<usize> {
 
 pub fn blank(bytes: &[u8]) -> bool {
     early bytes.len() != block => false
-    for index in 0..block {
-        early bytes[index] != 0 => false
+    const zero = u8x32.splat(0)
+    let mask = zero
+    let at: usize = 0
+    loop {
+        early at >= block => break
+        mask = mask | u8x32.load(bytes, at)
+        at += 32
     }
-    true
-}
-
-fn masked(index: usize, byte: u8) -> u64 {
-    early index >= 148 && index < 156 => 32
-    byte.into<u64>()
+    mask.equal(zero).all()
 }
 
 pub fn sum(bytes: &[u8]) -> u64 {
-    let total: u64 = 0
-    for index in 0..block {
-        total += masked(index, bytes[index])
+    early bytes.len() < block => 0
+    const zero = u8x32.splat(0)
+    const ones = u8x32.splat(1) ^ zero
+    let sums = u32x8.splat(0)
+    let at: usize = 0
+    loop {
+        early at >= block => break
+        sums = sums + u8x32.load(bytes, at).dot(ones)
+        at += 32
+    }
+    let total = sums.sum()
+    for index in 148..156 {
+        total = total + 32 - bytes[index].into<u64>()
     }
     total
 }
@@ -101,8 +111,12 @@ fn mode(execute: bool) -> u64 {
 
 Frame : Self {
     fn clear(self: &var Self) {
-        for index in 0..block {
-            self.bytes[index] = 0
+        const zero = u8x32.splat(0)
+        let at: usize = 0
+        loop {
+            early at >= block => break
+            zero.store(self.bytes, at)
+            at += 32
         }
     }
     fn place(self: &var Self, start: usize, source: &[u8]) {
