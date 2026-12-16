@@ -7,49 +7,114 @@ struct Run {
     count: usize
 }
 
-fn widths(table: &var [u16], reader: &var bit.Reader) -> Option<bool> {
-    const count = reader.read(4)? + 4
+fn next(table: &[u32], stream: &var bit.Stream) -> Option<usize> {
+    stream.fill()
+    const entry = table[(stream.buffer & 127).as<usize>()]
+    const width = (entry & 0xff).as<usize>()
+    early (entry & 0x80000000) != 0 || stream.count < width => Option.none
+    stream.buffer = stream.buffer >> width.as<u64>()
+    stream.count -= width
+    Option.some(((entry >> 8) & 0xff).as<usize>())
+}
+
+fn widths(table: &var [u32], stream: &var bit.Stream) -> Option<bool> {
+    const count = stream.take(4)? + 4
     let lengths: [u8; 19] = [0; 19]
     for index in 0..count {
-        lengths[order[index]] = reader.read(3)?.as<u8>()
+        lengths[order[index]] = stream.take(3)?.as<u8>()
     }
-    tree.build(&lengths, table, false)
+    tree.compile(tree.Role.header, &lengths, table, false)
 }
 
-fn zeros(symbol: usize, reader: &var bit.Reader) -> Option<Run> {
-    early symbol == 17 => Option.some(Run { width: 0, count: reader.read(3)? + 3 })
-    Option.some(Run { width: 0, count: reader.read(7)? + 11 })
+fn zeros(symbol: usize, stream: &var bit.Stream) -> Option<Run> {
+    early symbol == 17 => Option.some(Run { width: 0, count: stream.take(3)? + 3 })
+    Option.some(Run { width: 0, count: stream.take(7)? + 11 })
 }
 
-fn repeat(previous: Option<u8>, symbol: usize, reader: &var bit.Reader) -> Option<Run> {
+fn repeat(previous: Option<u8>, symbol: usize, stream: &var bit.Stream) -> Option<Run> {
     early symbol < 16 => Option.some(Run { width: symbol.as<u8>(), count: 1 })
-    early symbol > 16 => zeros(symbol, reader)
+    early symbol > 16 => zeros(symbol, stream)
     const width = previous?
-    Option.some(Run { width, count: reader.read(2)? + 3 })
+    Option.some(Run { width, count: stream.take(2)? + 3 })
 }
 
-fn decode(lengths: &var [u8], table: &[u16], reader: &var bit.Reader) -> Option<bool> {
+fn decode(lengths: &var [u8], table: &[u32], stream: &var bit.Stream) -> Option<bool> {
     let index: usize = 0
     let previous: Option<u8> = Option.none
     loop {
         early index == lengths.len() => break
-        const symbol = tree.read(table, reader)?
-        const run = repeat(previous, symbol, reader)?
+        const symbol = next(table, stream)?
+        const run = repeat(previous, symbol, stream)?
         early run.count > lengths.len() - index => Option.none
-        for offset in index..(index + run.count) {
-            lengths[offset] = run.width
-        }
+        lengths[index..(index + run.count)].fill(run.width)
         index += run.count
         previous = Option.some(run.width)
     }
     Option.some(true)
 }
 
-fn expand(lengths: &var [u8], reader: &var bit.Reader) -> Option<bool> {
-    let table: [u16; 304] = [0; 304]
-    const ready = widths(&var table, reader)?
+fn expand(lengths: &var [u8], stream: &var bit.Stream) -> Option<bool> {
+    let table: [u32; 128] = [0; 128]
+    const ready = widths(&var table, stream)?
     early !ready => Option.none
-    decode(lengths, &table, reader)
+    decode(lengths, &table, stream)
+}
+
+pub fn load(literals: &var [u32], distances: &var [u32], stream: &var bit.Stream) -> Option<bool> {
+    const literal = stream.take(5)? + 257
+    const distance = stream.take(5)? + 1
+    early literal > 286 => Option.none
+    let lengths: [u8; 318] = [0; 318]
+    const total = literal + distance
+    const ready = expand(&var lengths[..total], stream)?
+    early !ready || lengths[256] == 0 => Option.none
+    const built = tree.compile(tree.Role.literal, &lengths[..literal], literals, true)?
+    early !built => Option.none
+    tree.compile(tree.Role.distance, &lengths[literal..total], distances, true)
+}
+
+pub fn fixed(literals: &var [u32], distances: &var [u32]) -> Option<bool> {
+    let sizes: [u8; 288] = [8; 288]
+    sizes[144..256].fill(9)
+    sizes[256..280].fill(7)
+    const spans: [u8; 32] = [5; 32]
+    const ready = tree.compile(tree.Role.literal, &sizes, literals, false)?
+    early !ready => Option.none
+    tree.compile(tree.Role.distance, &spans, distances, false)
+}
+
+fn blank(symbol: usize, reader: &var bit.Reader) -> Option<Run> {
+    early symbol == 17 => Option.some(Run { width: 0, count: reader.read(3)? + 3 })
+    Option.some(Run { width: 0, count: reader.read(7)? + 11 })
+}
+
+fn step(previous: Option<u8>, symbol: usize, reader: &var bit.Reader) -> Option<Run> {
+    early symbol < 16 => Option.some(Run { width: symbol.as<u8>(), count: 1 })
+    early symbol > 16 => blank(symbol, reader)
+    const width = previous?
+    Option.some(Run { width, count: reader.read(2)? + 3 })
+}
+
+fn unfold(lengths: &var [u8], reader: &var bit.Reader) -> Option<bool> {
+    const count = reader.read(4)? + 4
+    let sizes: [u8; 19] = [0; 19]
+    for index in 0..count {
+        sizes[order[index]] = reader.read(3)?.as<u8>()
+    }
+    let table: [u16; 304] = [0; 304]
+    early !tree.build(&sizes, &var table, false)? => Option.none
+    let index: usize = 0
+    let previous: Option<u8> = Option.none
+    loop {
+        early index == lengths.len() => break
+        const symbol = tree.read(&table, reader)?
+        const run = step(previous, symbol, reader)?
+        early run.count > lengths.len() - index => Option.none
+        lengths[index..(index + run.count)].fill(run.width)
+        index += run.count
+        previous = Option.some(run.width)
+    }
+    Option.some(true)
 }
 
 pub fn read(tables: &var [u16], reader: &var bit.Reader) -> Option<bool> {
@@ -60,7 +125,7 @@ pub fn read(tables: &var [u16], reader: &var bit.Reader) -> Option<bool> {
     early literal > 286 => Option.none
     let lengths: [u8; 318] = [0; 318]
     const total = literal + distance
-    const ready = expand(&var lengths[..total], reader)?
+    const ready = unfold(&var lengths[..total], reader)?
     early !ready || lengths[256] == 0 => Option.none
     const built = tree.build(&lengths[..literal], &var tables[..edge], true)?
     early !built => Option.none

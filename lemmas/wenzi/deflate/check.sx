@@ -1,28 +1,118 @@
-pub fn adler(source: &[u8]) -> u32 {
-    let low: u32 = 1
-    let high: u32 = 0
-    for index in 0..source.len() {
-        low = (low + source[index].into<u32>()) % 65521
-        high = (high + low) % 65521
-    }
-    (high << 16) | low
+const modulus: u64 = 65521
+const lower: [u8; 32] = [32, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1]
+const upper: [u8; 32] = [64, 63, 62, 61, 60, 59, 58, 57, 56, 55, 54, 53, 52, 51, 50, 49, 48, 47, 46, 45, 44, 43, 42, 41, 40, 39, 38, 37, 36, 35, 34, 33]
+
+struct State {
+    low: u64
+    high: u64
 }
 
-fn step(value: u32) -> u32 {
-    early (value & 1) == 0 => value >> 1
-    (value >> 1) ^ 0xedb88320
+fn scalar(bytes: &[u8], state: State) -> State {
+    let low = state.low
+    let high = state.high
+    for index in 0..bytes.len() {
+        low += bytes[index].into<u64>()
+        high += low
+    }
+    State { low: low % modulus, high: high % modulus }
+}
+
+fn chunk(bytes: &[u8], state: State) -> State {
+    const zero = u8x32.splat(0)
+    const ones = u8x32.splat(1) ^ zero
+    const first = u8x32.from(upper) ^ zero
+    const second = u8x32.from(lower) ^ zero
+    let sums = u32x8.splat(0)
+    let running = u32x8.splat(0)
+    let weighted = u32x8.splat(0)
+    let at: usize = 0
+    loop {
+        early at >= bytes.len() => break
+        const left = u8x32.load(bytes, at)
+        const right = u8x32.load(bytes, at + 32)
+        running = running + sums
+        sums = sums + left.dot(ones) + right.dot(ones)
+        weighted = weighted + left.dot(first) + right.dot(second)
+        at += 64
+    }
+    const next = (state.low + sums.sum()) % modulus
+    const high = (state.high + state.low * bytes.len().as<u64>() + running.sum() * 64 + weighted.sum()) % modulus
+    State { low: next, high }
+}
+
+pub fn adler(source: &[u8]) -> u32 {
+    let state = State { low: 1, high: 0 }
+    let at: usize = 0
+    const stride: usize = 5504
+    loop {
+        const left = source.len() - at
+        early left < 64 => break
+        const aligned = (left >> 6) << 6
+        const take = pick(aligned > stride, stride, aligned)
+        state = chunk(&source[at..(at + take)], state)
+        at += take
+    }
+    const done = scalar(&source[at..], state)
+    ((done.high << 16) | done.low).as<u32>()
+}
+
+fn reduce(lane: u64x2) -> u32 {
+    const zero = u64x2.splat(0)
+    const pair = u64x2.from([0x0ccaa009e, 0x163cd6124]) ^ zero
+    const product = lane.clmul(pair, 0x00)
+    const low = lane.lane(1) ^ product.lane(0)
+    const high = product.lane(1)
+    const middle = Carry.clmul(low & 0xffffffff, 0x163cd6124)
+    const merged = ((low >> 32) | (high << 32)) ^ middle.low
+    const quotient = Carry.clmul(merged & 0xffffffff, 0x1f7011641).low & 0xffffffff
+    const cancel = Carry.clmul(quotient, 0x1db710641)
+    (((merged ^ cancel.low) >> 32) & 0xffffffff).as<u32>()
+}
+
+fn tail(bytes: &[u8], seed: u32) -> u32 {
+    let value = seed
+    for index in 0..bytes.len() {
+        value = value.crc32(bytes[index])
+    }
+    value ^ 0xffffffff
+}
+
+fn collapse(bytes: &[u8], seed: u64x2) -> u32 {
+    const zero = u64x2.splat(0)
+    const single = u64x2.from([0x1751997d0, 0x0ccaa009e]) ^ zero
+    let lane = seed
+    let at: usize = 0
+    loop {
+        early bytes.len() - at < 16 => break
+        lane = (u64x2.load(bytes, at) ^ lane.clmul(single, 0x00)) ^ lane.clmul(single, 0x11)
+        at += 16
+    }
+    tail(&bytes[at..], reduce(lane))
+}
+
+fn large(source: &[u8]) -> u32 {
+    const zero = u64x2.splat(0)
+    const stride = u64x2.from([0x03db1ecdc, 0x174359406]) ^ zero
+    let first = u64x2.from([0xffffffff, 0]) ^ u64x2.load(source, 0)
+    let second = zero ^ u64x2.load(source, 16)
+    let third = zero ^ u64x2.load(source, 32)
+    let at: usize = 48
+    loop {
+        early source.len() - at < 48 => break
+        first = (u64x2.load(source, at) ^ first.clmul(stride, 0x00)) ^ first.clmul(stride, 0x11)
+        second = (u64x2.load(source, at + 16) ^ second.clmul(stride, 0x00)) ^ second.clmul(stride, 0x11)
+        third = (u64x2.load(source, at + 32) ^ third.clmul(stride, 0x00)) ^ third.clmul(stride, 0x11)
+        at += 48
+    }
+    const pair = u64x2.from([0x1751997d0, 0x0ccaa009e]) ^ zero
+    first = (second ^ first.clmul(pair, 0x00)) ^ first.clmul(pair, 0x11)
+    const merged = (third ^ first.clmul(pair, 0x00)) ^ first.clmul(pair, 0x11)
+    collapse(&source[at..], merged)
 }
 
 pub fn crc(source: &[u8]) -> u32 {
-    let value: u32 = 0xffffffff
-    for index in 0..source.len() {
-        value = value ^ source[index].into<u32>()
-        let left: usize = 8
-        loop {
-            early left == 0 => break
-            value = step(value)
-            left -= 1
-        }
-    }
-    value ^ 0xffffffff
+    early source.len() < 16 => tail(source, 0xffffffff)
+    early source.len() >= 48 => large(source)
+    const seed = u64x2.from([0xffffffff, 0]) ^ u64x2.load(source, 0)
+    collapse(&source[16..], seed)
 }

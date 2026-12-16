@@ -1,96 +1,181 @@
-import wenzi.deflate.{bit, code}
+import wenzi.deflate.{bit, encode}
 
-view Source {
-    input: &[u8]
+struct Found {
+    count: usize
+    span: usize
+}
+
+Found : Copy {}
+
+struct Cursor {
     at: usize
-    table: &var [usize]
+    start: usize
+    used: usize
 }
 
-Source : Self {
-    fn hash(self: &Self) -> usize {
-        let value = self.input[self.at].into<usize>()
-        value = value * 31 + self.input[self.at + 1].into<usize>()
-        value = value * 31 + self.input[self.at + 2].into<usize>()
-        value & (self.table.len() - 1)
-    }
-    fn measure(self: &Self, span: usize) -> usize {
-        early span == 0 => 0
-        let count: usize = 0
-        const previous = self.at - span
-        loop {
-            early count == 258 || count == self.input.len() - self.at => break
-            early self.input[self.at + count] != self.input[previous + count] => break
-            count += 1
+view Scanner {
+    input: &[u8]
+    head: &var [u16]
+}
+
+fn pack(count: usize, span: usize) -> u32 {
+    0x80000000 | ((count - 3).as<u32>() << 16) | (span - 1).as<u32>()
+}
+
+fn extend(input: &[u8], first: usize, second: usize, limit: usize) -> usize {
+    let matched: usize = 8
+    loop {
+        early limit - matched < 8 => break
+        const left = switch input.window<8>(first + matched) {
+            Option.some(word) => word.little<u64>()
+            Option.none => 0
         }
-        count
+        const right = switch input.window<8>(second + matched) {
+            Option.some(word) => word.little<u64>()
+            Option.none => 0
+        }
+        const diff = left ^ right
+        early diff != 0 => matched + (diff.trailing() >> 3).as<usize>()
+        matched += 8
     }
-    fn search(self: &var Self) -> usize {
-        early self.input.len() - self.at < 3 => 0
-        const index = self.hash()
-        const entry = self.table[index]
-        self.table[index] = self.at + 1
-        early entry == 0 => 0
-        const span = self.at - (entry - 1)
-        early span > 32768 => 0
-        span
-    }
-    fn emit(self: &var Self, writer: &var bit.Writer) -> Option<usize> {
-        const span = self.search()
-        const count = self.measure(span)
-        early count >= 3 => match(writer, count, span)
-        early !fixed(writer, self.input[self.at].into<usize>()) => Option.none
-        Option.some(1)
-    }
-}
-
-fn fixed(writer: &var bit.Writer, symbol: usize) -> bool {
-    const word = code.fixed(symbol)
-    writer.write(bit.reverse(word.base, word.extra), word.extra)
-}
-
-fn length(count: usize) -> usize {
-    early count == 258 => 285
-    let symbol: usize = 257
     loop {
-        early code.length(symbol + 1).base > count => break
-        symbol += 1
+        early matched >= limit || input[first + matched] != input[second + matched] => break
+        matched += 1
     }
-    symbol
+    matched
 }
 
-fn distance(span: usize) -> usize {
-    let symbol: usize = 0
-    loop {
-        early symbol == 29 || code.distance(symbol + 1).base > span => break
-        symbol += 1
+Scanner : Self {
+    fn refresh(self: &var Self, start: usize, count: usize) -> bool {
+        early count < 4 || self.input.len() - start < 10 => true
+        const word = switch self.input.window<8>(start + 1) {
+            Option.some(bytes) => bytes.little<u64>()
+            Option.none => 0
+        }
+        const first = ((word.as<u32>() * 0x1e35a7bd) >> 19).as<usize>()
+        self.head[first] = ((start + 1) & 0xffff).as<u16>()
+        const second = (((word >> 8).as<u32>() * 0x1e35a7bd) >> 19).as<usize>()
+        self.head[second] = ((start + 2) & 0xffff).as<u16>()
+        const third = (((word >> 16).as<u32>() * 0x1e35a7bd) >> 19).as<usize>()
+        self.head[third] = ((start + 3) & 0xffff).as<u16>()
+        const fourth = (((word >> 24).as<u32>() * 0x1e35a7bd) >> 19).as<usize>()
+        self.head[fourth] = ((start + 4) & 0xffff).as<u16>()
+        early count < 10 || self.input.len() - (start + count) < 6 => true
+        const base = start + count - 3
+        const tail = switch self.input.window<8>(base) {
+            Option.some(bytes) => bytes.little<u64>()
+            Option.none => 0
+        }
+        const alpha = ((tail.as<u32>() * 0x1e35a7bd) >> 19).as<usize>()
+        self.head[alpha] = (base & 0xffff).as<u16>()
+        const beta = (((tail >> 8).as<u32>() * 0x1e35a7bd) >> 19).as<usize>()
+        self.head[beta] = ((base + 1) & 0xffff).as<u16>()
+        const gamma = (((tail >> 16).as<u32>() * 0x1e35a7bd) >> 19).as<usize>()
+        self.head[gamma] = ((base + 2) & 0xffff).as<u16>()
+        true
     }
-    symbol
+    fn quad(self: &Self, at: usize) -> u32 {
+        switch self.input.window<4>(at) {
+            Option.some(word) => word.little<u32>()
+            Option.none => 0
+        }
+    }
+    fn finish(self: &Self, prior: usize, at: usize, diff: u64) -> usize {
+        early diff != 0 => (diff.trailing() >> 3).as<usize>()
+        const left = self.input.len() - at
+        const limit = pick(left > 258, 258, left)
+        extend(self.input, prior, at, limit)
+    }
+    fn tail(self: &Self, first: usize, second: usize, limit: usize) -> usize {
+        let matched: usize = 4
+        loop {
+            early matched >= limit || self.input[first + matched] != self.input[second + matched] => break
+            matched += 1
+        }
+        matched
+    }
+    fn probe(self: &var Self, at: usize) -> Found {
+        const left = self.input.len() - at
+        early left < 8 => self.short(at)
+        const word = switch self.input.window<8>(at) {
+            Option.some(bytes) => bytes.little<u64>()
+            Option.none => 0
+        }
+        const slot = ((word.as<u32>() * 0x1e35a7bd) >> 19).as<usize>()
+        const raw = self.head[slot].into<usize>()
+        self.head[slot] = (at & 0xffff).as<u16>()
+        const distance = (at - raw) & 0xffff
+        early distance == 0 || distance > 32768 || distance > at => Found { count: 0, span: 0 }
+        const prior = at - distance
+        const other = switch self.input.window<8>(prior) {
+            Option.some(bytes) => bytes.little<u64>()
+            Option.none => 0
+        }
+        const diff = other ^ word
+        early (diff & 0xffffffff) != 0 => Found { count: 0, span: 0 }
+        Found { count: self.finish(prior, at, diff), span: distance }
+    }
+    fn short(self: &var Self, at: usize) -> Found {
+        const left = self.input.len() - at
+        early left < 4 => Found { count: 0, span: 0 }
+        const target = self.quad(at)
+        const slot = ((target * 0x1e35a7bd) >> 19).as<usize>()
+        const raw = self.head[slot].into<usize>()
+        self.head[slot] = (at & 0xffff).as<u16>()
+        const distance = (at - raw) & 0xffff
+        early distance == 0 || distance > 32768 || distance > at => Found { count: 0, span: 0 }
+        const prior = at - distance
+        early self.quad(prior) != target => Found { count: 0, span: 0 }
+        Found { count: self.tail(prior, at, left), span: distance }
+    }
+    fn emit(self: &Self, tokens: &var [u32], cursor: &var Cursor) -> bool {
+        tokens[cursor.used] = self.input[cursor.at].into<u32>()
+        cursor.used += 1
+        cursor.at += 1
+        true
+    }
+    fn step(self: &var Self, tokens: &var [u32], cursor: &var Cursor, found: Found) -> bool {
+        early found.count < 4 => self.emit(tokens, cursor)
+        tokens[cursor.used] = pack(found.count, found.span)
+        cursor.used += 1
+        const ignored = self.refresh(cursor.at, found.count)
+        cursor.at += found.count
+        ignored
+    }
+    fn run(self: &var Self, out: &var [u8]) -> Option<usize> {
+        let tokens: [u32; 4096] = [0; 4096]
+        let packer = bit.Packer { bytes: out, at: 0, buffer: 0, count: 0 }
+        let cursor = Cursor { at: 0, start: 0, used: 0 }
+        loop {
+            early cursor.at >= self.input.len() => break
+            const found = self.probe(cursor.at)
+            const lazy = found.count >= 4 && found.count <= 15 && self.input.len() - cursor.at >= 9
+            const shifted = lazy && advance(self, &var tokens, &var cursor, found)
+            early !shifted && !self.step(&var tokens, &var cursor, found) => Option.none
+            early cursor.used < 4092 && cursor.at - cursor.start < 65536 => continue
+            const last = cursor.at >= self.input.len()
+            early !encode.flush(&self.input[cursor.start..cursor.at], &tokens[..cursor.used], last, &var packer) => Option.none
+            cursor.start = cursor.at
+            cursor.used = 0
+        }
+        const blank = self.input.len() == 0
+        const pending = cursor.start < self.input.len() || blank
+        early pending && !encode.flush(&self.input[cursor.start..], &tokens[..cursor.used], true, &var packer) => Option.none
+        packer.finish()
+    }
 }
 
-fn pair(writer: &var bit.Writer, count: usize, span: usize) -> bool {
-    const symbol = length(count)
-    const word = code.length(symbol)
-    early !fixed(writer, symbol) || !writer.write(count - word.base, word.extra) => false
-    const index = distance(span)
-    const offset = code.distance(index)
-    writer.write(bit.reverse(index, 5), 5) && writer.write(span - offset.base, offset.extra)
-}
-
-fn match(writer: &var bit.Writer, count: usize, span: usize) -> Option<usize> {
-    early !pair(writer, count, span) => Option.none
-    Option.some(count)
+fn advance(scanner: &var Scanner, tokens: &var [u32], cursor: &var Cursor, found: Found) -> bool {
+    const probed = scanner.probe(cursor.at + 1)
+    early probed.count <= found.count + 1 => false
+    tokens[cursor.used] = scanner.input[cursor.at].into<u32>()
+    cursor.used += 1
+    cursor.at += 1
+    scanner.step(tokens, cursor, probed)
 }
 
 pub fn compress(input: &[u8], out: &var [u8]) -> Option<usize> {
-    let writer = bit.Writer { bytes: out, at: 0, used: 0 }
-    early !writer.write(3, 3) => Option.none
-    let table: [usize; 512] = [0; 512]
-    let source = Source { input, at: 0, table: &var table }
-    loop {
-        early source.at == input.len() => break
-        const count = source.emit(&var writer)?
-        source.at += count
-    }
-    early !fixed(&var writer, 256) => Option.none
-    Option.some(writer.size())
+    let head: [u16; 8192] = [0; 8192]
+    let scanner = Scanner { input, head: &var head }
+    scanner.run(out)
 }
